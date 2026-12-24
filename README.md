@@ -1,10 +1,14 @@
 # mcp-stickler
 
+[![CI](https://github.com/ACHultman/mcp-stickler/actions/workflows/ci.yml/badge.svg)](https://github.com/ACHultman/mcp-stickler/actions/workflows/ci.yml)
+
 A policy proxy for MCP servers. It starts the server you name, stands between it and your client, and enforces what the agent is allowed to do: which tools it sees, which it can call, with what arguments, and what comes back. It writes down every decision.
 
 ```sh
-npx -y github:ACHultman/mcp-stickler#v0.1.0 --read-only -- npx -y @modelcontextprotocol/server-filesystem ~/project
+npx -y github:ACHultman/mcp-stickler#v0.1.0 --read-only -- npx -y @modelcontextprotocol/server-filesystem@2.5.0 ~/project
 ```
+
+Node 22 or later. `~/project` has to exist. npm 12 needs `--allow-git=root` after `-y`. More under [Install](#install).
 
 Here is the reference filesystem server (2.5.0), listed directly and then through that command. The second column is what the model is told exists.
 
@@ -87,6 +91,8 @@ claude mcp add files -- npx -y github:ACHultman/mcp-stickler#v0.1.0 --read-only 
 }
 ```
 
+On npm 12, put `--allow-git=root` after `-y` in either form.
+
 The server gets a minimal environment (PATH, HOME and a few others), not yours. If it needs a token, name it: `--pass-env GITHUB_TOKEN`. The variable has to be in the environment the client gives the proxy, so put it in the client's `env` block too.
 
 ## See what a policy would do first
@@ -94,7 +100,7 @@ The server gets a minimal environment (PATH, HOME and a few others), not yours. 
 `report` starts the server, lists what it offers, shows what the policy would hide, and exits. It lists only. It calls nothing.
 
 ```
-$ mcp-stickler report --read-only -- npx -y @modelcontextprotocol/server-filesystem ~/project
+$ mcp-stickler report --read-only -- npx -y @modelcontextprotocol/server-filesystem@2.5.0 ~/project
 mcp-stickler 0.1.0 report
 server: secure-filesystem-server 2.5.0, protocol 2026-07-28 (per-request metadata)
 policy: sha256 35c66871ea08
@@ -133,7 +139,7 @@ The full reference, including the policy file, is [docs/policy.md](docs/policy.m
 A few things worth knowing:
 
 - **With any tool rule on, the callable set is the shown set.** A call must name exactly a tool the server listed and the policy left visible. A deny list for `write_file` is not defeated by a server that also answers to `Write_File`. Prompts and resources are matched by name instead, which is weaker; use allow lists for those.
-- **Redaction covers eleven formats** with fixed prefixes: PEM private keys, AWS access key IDs, GitHub, GitLab, Slack, Stripe, Anthropic, OpenAI, Google and npm tokens. `mcp-stickler formats` lists them. It does not catch AWS secret keys, JWTs, passwords, or anything encoded. It is for the tool that reads a `.env` by accident.
+- **Redaction covers eleven formats** with fixed prefixes: PEM private keys, AWS access key IDs, and GitHub (classic and fine-grained), GitLab, Slack, Stripe, Anthropic, OpenAI, Google and npm tokens. `mcp-stickler formats` lists them. It does not catch AWS secret keys, JWTs, passwords, or anything encoded. It is for the tool that reads a `.env` by accident.
 - **Methods I do not know are refused by default**, in both directions, with an error that names the flag to allow them. Otherwise an extension method could be a second way to run a tool. The tasks methods are in this category.
 - **Descriptions pass through as the server wrote them.** I do not truncate them (cutting a sentence can change its meaning) or scan them for injection (I could not tell you what that guarantees). Hidden tools contribute no text at all, definition hashes are logged so changes show, and two mechanical refusals are available: definitions over a size, and definitions containing invisible or bidirectional control characters.
 - **It fails closed.** A policy that does not parse, an unknown flag, a log that cannot be opened: exit 2 and the server is never started. A log write that fails mid-session ends the session.
@@ -193,4 +199,15 @@ npm run bench
 
 One runtime dependency (`cross-spawn`, for starting commands correctly on Windows). The proxy core is its own JSON-RPC framing; the official SDK is a dev dependency used only as a test client.
 
-Vulnerability reports: [SECURITY.md](SECURITY.md). Licence: MIT.
+[SECURITY.md](SECURITY.md) says how to report a vulnerability, and [CHANGELOG.md](CHANGELOG.md) says what changed.
+
+## Related
+
+- [mcp-pedant](https://github.com/ACHultman/mcp-pedant): the reviewer. It audits an MCP server and cites the spec for each finding.
+- [mcp-stickler](https://github.com/ACHultman/mcp-stickler): the proxy. It sits between a client and a stdio server and enforces a policy.
+- [careful-mcp-server](https://github.com/ACHultman/careful-mcp-server): the starter. It writes a TypeScript MCP server that passes the review.
+- [claude-plugins](https://github.com/ACHultman/claude-plugins): the marketplace. It installs my MCP servers as Claude Code plugins.
+
+## Licence
+
+MIT. Adam Hultman.
