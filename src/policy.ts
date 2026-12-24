@@ -487,18 +487,34 @@ export class Policy {
    */
   resource(uri: string): Verdict {
     if (!this.resourceRulesActive) return OK;
-    let decoded: string;
-    try {
-      decoded = decodeURIComponent(uri);
-    } catch {
-      return no("resources.uri", "resource URI has malformed percent-encoding");
+    // Every spelling a server might reduce this URI to by percent-decoding once, twice or three times.
+    const forms = [uri];
+    for (let round = 0; round < 4; round++) {
+      let decoded: string;
+      try {
+        decoded = decodeURIComponent(forms.at(-1) as string);
+      } catch {
+        return no("resources.uri", "resource URI has malformed percent-encoding");
+      }
+      if (decoded === forms.at(-1)) break;
+      if (round === 3) return no("resources.uri", "resource URI is percent-encoded more than three times over");
+      forms.push(decoded);
     }
-    for (const form of [uri, decoded]) {
+    for (const form of forms) {
       if (form.includes("\\") || /(^|\/)\.\.?(\/|$|[?#])/.test(form) || form.includes("\0")) {
         return no("resources.uri", "resource URI contains dot segments, a backslash or a NUL");
       }
     }
-    return this.listed("resources", uri, "resource");
+    // The deny list is tried against every decoded form, ignoring case, so that
+    // `NOTE://secret/1` and `note://%73ecret/1` do not walk past `note://secret/*`.
+    // The allow list is tried against the URI exactly as sent.
+    const { allow, deny } = this.lists.resources;
+    for (const form of forms) {
+      const denied = deny.matchIgnoringCase(form);
+      if (denied !== null) return no("resources.deny", `resource is on the deny list (${denied})`);
+    }
+    if (allow.size > 0 && allow.match(uri) === null) return no("resources.allow", "resource is not on the allow list");
+    return OK;
   }
 
   /**

@@ -82,7 +82,7 @@ Less than you would like. What holds:
 | The server cannot make the proxy deliver a response to a request that was refused, never sent, already answered or cancelled. | Same correlation rule as above. |
 | The server cannot ask the client for sampling, elicitation or roots if you deny those methods. | Legacy server-to-client requests are answered by the proxy with an error. In the 2026-07-28 revision, an `input_required` result that asks for a denied method is replaced with an error. |
 | A tool, prompt or resource the policy hides contributes no text to the model's context. | Hidden entries are removed whole, description and schema included. |
-| The server cannot use a JSON parsing difference between the proxy and the client to show the client an entry the proxy hid. | A filtered list is re-serialised from the filtered value. |
+| The server cannot use a JSON parsing difference between the proxy and the client to show the client an entry the proxy hid, or a request the proxy would have refused. | Every server message is re-serialised from the value the proxy judged. |
 | Text meant to be invisible to a human reviewer can be refused, if you turn that on. | `hiddenText: "refuse"` hides any listed entry containing bidi controls, Unicode tag characters, or control characters. Precise list in [docs/policy.md](policy.md). |
 
 ## What it does not do
@@ -170,7 +170,7 @@ I considered three options for descriptions and `instructions`.
 
 What the proxy does:
 
-1. **Passes server text through unchanged by default.** When no entry is hidden, the list result is forwarded byte for byte.
+1. **Passes server text through unchanged by default.** Every string in a list result reaches the client with the same characters the server sent. (The JSON around it is re-serialised; see "Parser differentials".)
 2. **Never forwards part of an entry.** Policy acts on whole tools, prompts and resources. An entry is either delivered as the server wrote it or not at all.
 3. **Records a SHA-256 of every listed definition and of `instructions`** in the audit log and in the report. Within a session, a definition that changes after it was first seen is logged as changed. Across sessions, diff two reports. That is how you notice a rug pull; the proxy does not block one in 0.1.
 4. **Offers two refusals with exact definitions, both off by default.** `limits.definitionBytes` hides any entry whose serialised definition is larger than a number you chose (this bounds context flooding and is not an injection defence). `hiddenText: "refuse"` hides any entry containing characters from a fixed list that render as nothing or reorder text. When either applies to `instructions`, they are stripped.
@@ -181,7 +181,9 @@ The honest summary: the proxy reduces how much untrusted text reaches the model 
 
 A proxy that inspects one parse of a message and forwards the original bytes can be fooled when the next reader parses those bytes differently. Duplicate keys are the classic case: `{"name":"write_file","name":"read_file"}` is `read_file` to a last-wins parser and `write_file` to a first-wins one.
 
-So the rule is: **anything forwarded to the server is a re-serialisation of the value the proxy checked**, never the client's bytes. Duplicate keys collapse to the one the proxy saw. Numbers keep their original text, so a re-serialised `1.0` or a 64-bit integer is not altered. In the other direction, a message is forwarded byte for byte when the proxy changed nothing in it, and re-serialised when it filtered or redacted. Input that is not valid UTF-8 is refused rather than decoded with replacement characters.
+So the rule is: **anything forwarded to the server is a re-serialisation of the value the proxy checked**, never the client's bytes. Duplicate keys collapse to the one the proxy saw. Numbers keep their original text, so a re-serialised `1.0` or a 64-bit integer is not altered. The same rule holds in the other direction: every server message the client receives is a re-serialisation of the value the proxy judged, whether or not anything was filtered. An earlier draft forwarded untouched server messages byte for byte. My own tests showed why that is wrong: a list with two `tools` keys, the second one innocent, was judged clean and delivered with both. Input that is not valid UTF-8 is refused rather than decoded with replacement characters.
+
+What re-serialising changes: whitespace between tokens goes, escape spellings are normalised (`\u00e9` becomes `é`), duplicate keys collapse to the last, and keys that look like array indices move to the front of their object, because that is how JavaScript objects iterate. Values do not change. The cost is measured in [docs/verification.md](verification.md).
 
 ### The callable set is the shown set
 

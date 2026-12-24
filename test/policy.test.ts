@@ -350,3 +350,28 @@ describe("the server's environment", () => {
     }
   });
 });
+
+describe("resource URIs spelled another way", () => {
+  it("a deny list holds against case and percent-encoding", () => {
+    const policy = new Policy(validatePolicy({ resources: { deny: ["note://secret/*"] } }, "test"));
+    for (const uri of ["note://secret/1", "NOTE://secret/1", "note://SECRET/1", "note://%73ecret/1", "note://%2573ecret/1", "Note://%53ecret/1"]) {
+      expect(policy.resource(uri), uri).toMatchObject({ ok: false, rule: "resources.deny" });
+    }
+    expect(policy.resource("note://public/1").ok).toBe(true);
+  });
+
+  it("an allow list is exact, and encoded dot segments are refused however deep the encoding", () => {
+    const policy = new Policy(validatePolicy({ resources: { allow: ["note://public/*"] } }, "test"));
+    expect(policy.resource("note://public/1").ok).toBe(true);
+    expect(policy.resource("NOTE://public/1")).toMatchObject({ ok: false, rule: "resources.allow" });
+    for (const uri of ["note://public/%2e%2e/secret/1", "note://public/%252e%252e/secret/1", "note://public/%25252e%25252e/secret/1", "note://public/%2525252525252e./x"]) {
+      expect(policy.resource(uri), uri).toMatchObject({ ok: false, rule: "resources.uri" });
+    }
+  });
+
+  it("documented limit: a different URI structure for the same thing is not recognised by a deny list", () => {
+    const policy = new Policy(validatePolicy({ resources: { deny: ["note://secret/*"] } }, "test"));
+    expect(policy.resource("note:/secret/1").ok).toBe(true);
+  });
+});
+

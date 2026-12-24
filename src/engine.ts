@@ -808,8 +808,10 @@ export class Engine {
 const UNLISTED: Verdict = { ok: false, rule: "tools.unlisted", why: "the server lists no tool with exactly this name" };
 const UNVERIFIABLE: Verdict = { ok: false, rule: "tools.unverifiable", why: "I could not list the server's tools to check this call" };
 
+/** An id for the log. A long string id is replaced by its hash: ids are chosen by the other side and are not a place to keep payloads. */
 function logId(id: unknown): unknown {
-  if (typeof id === "string" || typeof id === "number") return id;
+  if (typeof id === "string") return id.length <= 64 ? id : { sha256: sha256(id) };
+  if (typeof id === "number") return id;
   if (isRawNumber(id)) return rawText(id);
   return null;
 }
