@@ -62,7 +62,20 @@ export class LineSplitter {
     return lines;
   }
 
-  /** Bytes held waiting for a newline. A stream that ends with some is truncated. */
+  /**
+   * The stream ended. Whatever was waiting for a newline is the last line; a
+   * writer that forgot the final newline still gets judged like any other.
+   */
+  flush(): Buffer | null {
+    if (this.buffered === 0) return null;
+    let line = Buffer.concat(this.chunks, this.buffered);
+    this.chunks = [];
+    this.buffered = 0;
+    if (line.length > 0 && line[line.length - 1] === CR) line = line.subarray(0, line.length - 1);
+    return isBlank(line) ? null : line;
+  }
+
+  /** Bytes held waiting for a newline. */
   get pending(): number {
     return this.buffered;
   }

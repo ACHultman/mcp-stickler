@@ -40,11 +40,17 @@ function installHandlers(): void {
   process.on("exit", () => {
     for (const child of live) killTree(child, "SIGKILL");
   });
-  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
-    process.once(signal, () => {
-      for (const child of live) killTree(child, "SIGKILL");
-      process.exit(signal === "SIGINT" ? 130 : 143);
-    });
+  // SIGKILL cannot be caught. A proxy killed that way leaves the server to notice its stdin closing.
+  const signals: NodeJS.Signals[] = process.platform === "win32" ? ["SIGINT", "SIGTERM", "SIGHUP", "SIGBREAK"] : ["SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT", "SIGUSR2"];
+  for (const signal of signals) {
+    try {
+      process.once(signal, () => {
+        for (const child of live) killTree(child, "SIGKILL");
+        process.exit(signal === "SIGINT" ? 130 : 143);
+      });
+    } catch {
+      // A signal this platform does not have.
+    }
   }
 }
 

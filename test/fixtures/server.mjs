@@ -6,7 +6,9 @@
 // did not reach it.
 //
 // Modes: noise, unsolicited, ignore-cancel, awkward, dup-keys, unknown-notify,
-//        legacy-only, modern-only, paginate, silent-discover
+//        legacy-only, modern-only, paginate, silent-discover, ignore-eof,
+//        die-holding-stdout (exit 3 on the first ping, leaving a helper process holding stdout)
+import { spawn } from "node:child_process";
 import { appendFileSync } from "node:fs";
 
 const modes = new Set((process.env.FIXTURE_MODE ?? "").split(",").filter(Boolean));
@@ -228,6 +230,12 @@ function handleRequest(message) {
 
   switch (method) {
     case "ping":
+      if (modes.has("die-holding-stdout")) {
+        const helper = spawn(process.execPath, ["-e", "setTimeout(() => {}, 20000)"], { stdio: ["ignore", "inherit", "ignore"] });
+        record({ kind: "helper", pid: helper.pid });
+        helper.unref();
+        return void setTimeout(() => process.exit(3), 50);
+      }
       return result(id, {}, modern);
     case "tools/list": {
       const { slice, next } = page(tools, params?.cursor, modes.has("paginate") ? 4 : 1000);

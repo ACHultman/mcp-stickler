@@ -32,7 +32,7 @@ Relative paths in `arguments[].path.roots` and `log.path` are resolved against t
 | Key | Flag | Meaning |
 |---|---|---|
 | `readOnly` | `--read-only` | Show and allow only tools whose `annotations.readOnlyHint` is the boolean `true`. |
-| `tools.allow`, `tools.deny` | `--allow-tool`, `--deny-tool` | Globs over tool names. Deny beats allow. An empty allow list means "no allow list". |
+| `tools.allow`, `tools.deny` | `--allow-tool`, `--deny-tool` | Globs over tool names. Deny beats allow. An allow list that is present but empty is an error, in the file and on the command line: `--allow-tool "$UNSET"` should not become "allow everything". |
 | `resources.allow`, `resources.deny` | `--allow-resource`, `--deny-resource` | Globs over resource URIs. |
 | `prompts.allow`, `prompts.deny` | `--allow-prompt`, `--deny-prompt` | Globs over prompt names. |
 | `methods.deny` | `--deny-method` | Globs over JSON-RPC methods, either direction. |
@@ -55,11 +55,13 @@ Sizes on the command line take `k` and `m` suffixes (1024 and 1024²). In the fi
 
 `*` is any run of characters, including none and including `/`. `?` is exactly one character. Everything else is literal. Matching covers the whole string and is case-sensitive.
 
-There is one exception to case-sensitivity, and it only ever refuses more. `resources.deny` is tried, ignoring case, against the URI as sent and against the URI percent-decoded up to three times. `NOTE://secret/1` and `note://%73ecret/1` are both caught by `note://secret/*`. A URI with dot segments, a backslash or a NUL in any of those forms is refused outright when any resource rule is on.
+There is one exception to case-sensitivity, and it only ever refuses more. `resources.deny` is tried, ignoring case, against the URI as sent and against the URI percent-decoded up to three times. `NOTE://secret/1` and `note://%73ecret/1` are both caught by `note://secret/*`. A URI with dot segments, a backslash or a control character (tab and newline included, which URL parsers delete) in any of those forms is refused outright when any resource rule is on. `resources.allow` is matched against the URI exactly as sent.
+
+Prompts and resources are matched by the name or URI the client sends, not against the set the server listed. The threat model says what that leaves open. Prefer allow lists for them.
 
 ## How tool rules are applied
 
-When `readOnly`, `tools.allow`, `tools.deny`, `limits.definitionBytes` or `hiddenText: "refuse"` is set, a tool rule is "active", and two things follow.
+When `readOnly`, `tools.allow`, `tools.deny`, `limits.definitionBytes`, `hiddenText: "refuse"` or any argument rule is set, a tool rule is "active", and two things follow. (Argument rules count because they are chosen by tool name, and a name only means something if it is one the server listed.)
 
 1. Every `tools/list` result is filtered, on every page.
 2. A `tools/call` is forwarded only if it names, byte for byte, a tool the server has listed and the policy left visible. If the proxy has not seen the list yet, it asks for it itself (all pages), holding the client's later messages in order until it has. If the server will not answer within 10 seconds, the call is refused. After `notifications/tools/list_changed`, the proxy forgets what it knew and asks again before the next call.
@@ -72,9 +74,9 @@ With no tool rule active, calls pass without a listing.
 
 Each rule names a tool glob (default `*`), an argument-name glob, and exactly one check. The argument name is matched against object keys at any depth inside `arguments`, so `path` covers `arguments.path` and `arguments.options.path`. Under a matching key, every string is checked, including strings inside arrays and nested objects. A matching key whose value holds no string passes. If any rule applies to a tool and `arguments` is not an object, the call is refused.
 
-**`path`**: the string must name a location inside one of `roots`. The proxy refuses an empty string, a NUL, a leading `~`, and `file:` URLs. It resolves the path against the server's working directory, resolves symlinks in the longest prefix that exists, and requires the result to be inside a root (roots are themselves resolved once at startup and must exist). This is a check at one moment by one program. See the threat model for what that does not cover.
+**`path`**: the string must name a location inside one of `roots`. The proxy refuses an empty string, a NUL, a leading `~`, and whitespace at either end. A `file:` URL is converted to a path first. It then walks the path from the server's working directory the way the operating system would: one component at a time, following each symlink as it meets it, and applying `..` to the real directory reached so far (so `link/../x` is the parent of wherever `link` points, not `x`). Components that do not exist yet are kept as written. A symlink whose target does not exist is refused. The result must be inside a root (roots are themselves resolved once at startup and must exist). This is a check at one moment by one program. See the threat model for what that does not cover.
 
-**`url`**: the string must parse as a URL with an allowed scheme (default `https` only), no username or password, and a host on the list. Host entries are `host`, `*.host` (subdomains, not the bare host), or either with `:port`. Without a port in the entry only the scheme's default port is allowed. Strings with a backslash, a control character, whitespace or any non-ASCII character are refused before parsing, because those are where URL parsers disagree. The proxy does not resolve names and does not know about redirects.
+**`url`**: the string must parse as a URL with an allowed scheme (default `https` only), no username or password, and a host on the list. Host entries are `host`, `*.host` (subdomains, not the bare host), or either with `:port`. Without a port in the entry only the scheme's default port is allowed. Strings with a backslash, a control character, whitespace or any non-ASCII character are refused before parsing, and a parsed host with anything but letters, digits, dots and hyphens (or a bracketed IPv6 address) is refused after, because those are where URL parsers disagree. The proxy does not resolve names and does not know about redirects.
 
 **`deny`**: a JavaScript regular expression (`flags` may be any of `i`, `m`, `s`, `u`). A string that matches is refused. `--deny-arg-pattern` makes a rule with `"arg": "*"`, which covers every string in the arguments.
 
@@ -104,12 +106,12 @@ A refused request from the server is answered by the proxy on the client's behal
 | Code | When |
 |---|---|
 | `-32700` | The client's line is not valid UTF-8 or not JSON. |
-| `-32600` | Not a JSON-RPC 2.0 message, a batch, a bad id, an id already in flight, or over `limits.requestBytes`. |
+| `-32600` | Not a JSON-RPC 2.0 message, a batch, a bad id, an id already in flight, a message that is both a request and a response, or over `limits.requestBytes`. |
 | `-32601` | Method denied or unknown. |
 | `-32602` | Tool, resource, prompt or arguments refused. |
-| `-32603` | The server's response was withheld (too large, or it asked for a refused method), or the proxy stopped. |
+| `-32603` | The server's response was withheld (too large, malformed, or it asked for a refused method), or the proxy stopped, or the server exited with the request unanswered. |
 
-Rule names in `error.data` and in the log: `readOnly`, `tools.allow`, `tools.deny`, `tools.unlisted`, `tools.unverifiable`, `resources.allow`, `resources.deny`, `resources.uri`, `prompts.allow`, `prompts.deny`, `methods.deny`, `methods.unknown`, `arguments[n].path`, `arguments[n].url`, `arguments[n].deny`, `arguments`, `limits.requestBytes`, `limits.responseBytes`, `limits.definitionBytes`, `hiddenText`, `instructions`, `malformed`, `framing.json`, `framing.jsonrpc`, `framing.batch`, `framing.id`, `framing.duplicateId`, `response.unsolicited`, `progress.unknown`, `cancel.unknown`.
+Rule names in `error.data` and in the log: `readOnly`, `tools.allow`, `tools.deny`, `tools.unlisted`, `tools.unverifiable`, `resources.allow`, `resources.deny`, `resources.uri`, `resources.hidden`, `prompts.allow`, `prompts.deny`, `prompts.hidden`, `methods.deny`, `methods.unknown`, `arguments[n].path`, `arguments[n].url`, `arguments[n].deny`, `arguments`, `limits.requestBytes`, `limits.responseBytes`, `limits.definitionBytes`, `hiddenText`, `instructions`, `malformed`, `framing.utf8`, `framing.json`, `framing.jsonrpc`, `framing.mixed`, `framing.batch`, `framing.id`, `framing.duplicateId`, `response.unsolicited`, `progress.unknown`, `cancel.unknown`.
 
 ## Secret formats
 
@@ -129,7 +131,7 @@ Rule names in `error.data` and in the log: `readOnly`, `tools.allow`, `tools.den
 | `google-api-key` | `AIza` followed by 35 characters |
 | `npm-token` | `npm_` tokens |
 
-Chosen because each has a fixed prefix and length, so a match is almost never anything else. Not on the list, on purpose: AWS secret access keys (40 base64 characters with no marker), JWTs (too many are not secrets), passwords, connection strings, and anything found by entropy. Redaction runs on each string value of a server message after JSON decoding, so a token written with `\u` escapes is still caught. A token split across two strings, base64-encoded, or inside binary content is not.
+Chosen because each has a fixed prefix and length, so a match is almost never anything else. A private key block is matched when its `END` line comes within 20,000 characters of its `BEGIN` line. The two formats with plain upper-case prefixes (`AKIA`/`ASIA` and `AIza`) must not follow a letter or digit; the rest are matched wherever the prefix appears, including straight after an ANSI colour code or a literal `\n`. Not on the list, on purpose: AWS secret access keys (40 base64 characters with no marker), JWTs (too many are not secrets), passwords, connection strings, and anything found by entropy. Redaction runs on each string value of a server message after JSON decoding, so a token written with `\u` escapes is still caught. A token split across two strings, base64-encoded, inside binary content, or used as an object key is not.
 
 ## Hidden text
 

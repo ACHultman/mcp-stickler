@@ -55,7 +55,7 @@ Every line below is a claim I test. The test that covers it is named in [docs/ve
 |---|---|
 | A tool that policy hides is not in any `tools/list` result the client receives. | List results are filtered entry by entry before forwarding. |
 | A `tools/call` for a tool the client was not shown never reaches the server. | When any tool rule is active, a call must name, exactly, a tool the server listed and policy left visible. Anything else is answered by the proxy with an error. Exact means byte-equal; a server that would have accepted `Write_File` for `write_file` never gets the chance. |
-| The same for resources (by URI) and prompts (by name). | `resources/read`, `resources/subscribe`, `subscriptions/listen` and `prompts/get` are checked; lists are filtered. |
+| A read, subscription or get that policy refuses never reaches the server. | `resources/read`, `resources/subscribe`, `subscriptions/listen`, `prompts/get` and `completion/complete` are checked by URI or name against the allow and deny lists, and against every entry the proxy removed from a listing earlier in the session. Lists are filtered. This is weaker than the rule for tools: see "Prompts and resources are matched by name". |
 | A call whose arguments break a guard never reaches the server. | Guards run on the parsed arguments. What is forwarded is a re-serialisation of exactly the value that was checked (see "Parser differentials"). |
 | A method the proxy does not know is refused. | See "Unknown methods". |
 | The client gets exactly one answer to a refused request, and it says the proxy refused it. | The proxy answers; the server never sees the request, and a forged response from the server for that id is dropped. |
@@ -83,6 +83,7 @@ Less than you would like. What holds:
 | The server cannot ask the client for sampling, elicitation or roots if you deny those methods. | Legacy server-to-client requests are answered by the proxy with an error. In the 2026-07-28 revision, an `input_required` result that asks for a denied method is replaced with an error. |
 | A tool, prompt or resource the policy hides contributes no text to the model's context. | Hidden entries are removed whole, description and schema included. |
 | The server cannot use a JSON parsing difference between the proxy and the client to show the client an entry the proxy hid, or a request the proxy would have refused. | Every server message is re-serialised from the value the proxy judged. |
+| The server cannot send one line that is a request to one reader and a response to another, or a result to one and an error to another. | A message that mixes `method` with `result` or `error` is dropped. A response with both `result` and `error`, or neither, is withheld. What is forwarded has only the members its kind may have: `jsonrpc`, `id`, `method`, `params`, or `jsonrpc`, `id`, and one of `result` and `error`. |
 | Text meant to be invisible to a human reviewer can be refused, if you turn that on. | `hiddenText: "refuse"` hides any listed entry containing bidi controls, Unicode tag characters, or control characters. Precise list in [docs/policy.md](policy.md). |
 
 ## What it does not do
@@ -118,6 +119,16 @@ A tool that only reads can take its arguments and send them anywhere. If the mod
 - URL checks use the WHATWG parser in Node and refuse anything with characters that other parsers are known to read differently. The server may still use a different parser, follow a redirect, or resolve the name to an internal address. The proxy does not resolve DNS.
 - Deny patterns are your regular expressions run on strings a model chose. A pattern with catastrophic backtracking is a denial of service you wrote. The request size limit bounds it.
 
+### Prompts and resources are matched by name
+
+For tools, a call is checked against the set the server listed. For prompts and resources it is not. Resource templates make the set of valid URIs open-ended, and I chose not to build a second and third catalogue for 0.1. So:
+
+- A **deny** list for prompts or resources is matched against what the client sends. For resource URIs the match ignores case and looks through up to three layers of percent-encoding, and URIs with dot segments, backslashes or control characters are refused. That covers the spellings I could think of. It does not cover a server that treats two structurally different URIs as the same thing (`note:/secret/1` and `note://secret/1`), or a server that is lenient about prompt names.
+- An **allow** list does not have this problem. Use one where it matters.
+- An entry hidden for its content (`hiddenText`, `limits.definitionBytes`) is refused by name only after the proxy has seen it in a listing.
+- A resource template is listed or hidden by matching the template string against the globs. Reads are checked on the concrete URI.
+- Resource links and embedded resources inside a tool result are not filtered.
+
 ### Redaction is a short list of formats
 
 It catches tokens with a fixed, recognisable shape. It does not catch an AWS secret key (40 characters of base64 with no prefix), a database password, a JWT, or anything a server has encoded, split across fields, or compressed. A malicious server can defeat it trivially. It is a seat belt for honest tools, not a data loss prevention system.
@@ -125,6 +136,17 @@ It catches tokens with a fixed, recognisable shape. It does not catch an AWS sec
 ### The audit log is a file
 
 It is opened append-only and written before the message it describes is forwarded. It is not signed, chained, or shipped anywhere. Anyone who can write the file can rewrite it, and that includes an agent with a shell. It records hashes and sizes by default, so it tells you *that* a call happened and lets you match it to a payload you have, not what the payload was. Hashes of short, guessable arguments can be brute-forced; they are for correlation, not secrecy. Turn on payload logging and the log itself becomes sensitive.
+
+### Smaller things I know about
+
+- **A tool listed twice across pages.** Within one list result, the strictest verdict for a name wins. Across pages, the last one seen wins. Only a server that is lying about annotations anyway can use this.
+- **A changed tool list with no notification.** The proxy re-reads the list after `notifications/tools/list_changed`. A server that changes a tool's annotations silently is judged on what it last listed.
+- **Secrets in object keys.** Redaction rewrites string values, not keys.
+- **Deeply nested JSON.** A message nested several thousand levels deep is treated as not JSON: refused from the client, dropped from the server. The request it answered then never gets a reply through the proxy.
+- **Strict ids.** A response is matched to a request by id, including the id's JSON type. A server that answers id `1` with `"1"` gets its response dropped.
+- **A proxy killed with SIGKILL.** It cannot clean up. The server sees its stdin close, which is the signal the stdio transport tells servers to exit on; one that ignores it is orphaned. The endings I test do take the server along: the client closing stdin, a server that ignores that, SIGTERM, SIGHUP, SIGQUIT, and the proxy stopping itself.
+- **Windows process trees.** A server stopped by force is stopped with `taskkill /T /F`.
+- **Regular expressions in the policy** are yours. See above.
 
 ### Other things outside the line
 

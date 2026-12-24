@@ -155,6 +155,10 @@ function oneOf<T extends string>(value: unknown, where: string, options: readonl
 
 function listRule(value: unknown, where: string, extra: readonly string[] = []): ListRule {
   const record = keys(value, where, ["allow", "deny", ...extra]);
+  const allow = own(record, "allow");
+  if (Array.isArray(allow) && allow.length === 0) {
+    fail(`${where}.allow`, "is empty. An allow list with nothing on it would allow everything, which is surely not what was meant. Remove the key or list something");
+  }
   const rule: ListRule = {};
   if (own(record, "allow") !== undefined) rule.allow = strings(own(record, "allow"), `${where}.allow`);
   if (own(record, "deny") !== undefined) rule.deny = strings(own(record, "deny"), `${where}.deny`);
@@ -403,9 +407,16 @@ export class Policy {
     };
     this.argumentRules = (input.arguments ?? []).map((rule, index) => this.compileArgumentRule(rule, index));
     this.toolRulesActive =
-      this.readOnly || this.lists.tools.allow.size > 0 || this.lists.tools.deny.size > 0 || this.definitionBytes !== null || this.refuseHiddenText;
-    this.resourceRulesActive = this.lists.resources.allow.size > 0 || this.lists.resources.deny.size > 0;
-    this.promptRulesActive = this.lists.prompts.allow.size > 0 || this.lists.prompts.deny.size > 0;
+      this.readOnly ||
+      this.lists.tools.allow.size > 0 ||
+      this.lists.tools.deny.size > 0 ||
+      this.definitionBytes !== null ||
+      this.refuseHiddenText ||
+      // An argument rule is chosen by tool name. It only means something if the name is one the server listed, exactly.
+      this.argumentRules.length > 0;
+    const entryRules = this.definitionBytes !== null || this.refuseHiddenText;
+    this.resourceRulesActive = this.lists.resources.allow.size > 0 || this.lists.resources.deny.size > 0 || entryRules;
+    this.promptRulesActive = this.lists.prompts.allow.size > 0 || this.lists.prompts.deny.size > 0 || entryRules;
   }
 
   /** True when the policy changes nothing a bare proxy would not. */
@@ -501,8 +512,10 @@ export class Policy {
       forms.push(decoded);
     }
     for (const form of forms) {
-      if (form.includes("\\") || /(^|\/)\.\.?(\/|$|[?#])/.test(form) || form.includes("\0")) {
-        return no("resources.uri", "resource URI contains dot segments, a backslash or a NUL");
+      // Control characters include tab, CR and LF, which URL parsers delete: "sec\tret" is "secret" to them.
+      // eslint-disable-next-line no-control-regex -- control characters are the point
+      if (form.includes("\\") || /(^|\/)\.\.?(\/|$|[?#])/.test(form) || /[\u0000-\u001f\u007f]/.test(form)) {
+        return no("resources.uri", "resource URI contains dot segments, a backslash or a control character");
       }
     }
     // The deny list is tried against every decoded form, ignoring case, so that

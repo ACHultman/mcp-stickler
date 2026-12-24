@@ -61,6 +61,30 @@ const LIST_FIELDS: Record<string, { field: string; kind: EntryKind }> = {
   "prompts/list": { field: "prompts", kind: "prompt" },
 };
 
+/**
+ * The members each kind of JSON-RPC message may have. A message is forwarded
+ * as exactly these, so a line cannot be a request to one reader and a response
+ * to another.
+ */
+const REQUEST_SHAPE = ["jsonrpc", "id", "method", "params"] as const;
+const NOTIFICATION_SHAPE = ["jsonrpc", "method", "params"] as const;
+
+function shaped(message: Json, members: readonly string[]): Json {
+  const out: Json = {};
+  for (const member of members) if (Object.hasOwn(message, member)) out[member] = message[member];
+  return out;
+}
+
+/** A response is a result or an error, never both and never neither. Null when it is not one. */
+function shapedResponse(message: Json): Json | null {
+  const hasResult = Object.hasOwn(message, "result");
+  const hasError = Object.hasOwn(message, "error");
+  if (hasResult === hasError) return null;
+  return shaped(message, ["jsonrpc", "id", hasResult ? "result" : "error"]);
+}
+
+const MIXED: Verdict = { ok: false, rule: "framing.mixed", why: "the message mixes the members of a request and a response, or of a result and an error" };
+
 const META_KEYS = ["io.modelcontextprotocol/protocolVersion", "io.modelcontextprotocol/clientInfo", "io.modelcontextprotocol/clientCapabilities"];
 const MAX_LIST_PAGES = 100;
 const MAX_NAMES_LOGGED = 500;
@@ -129,12 +153,32 @@ export class Engine {
     if (this.dead) return;
     this.dead = true;
     // No audit record is possible if the log is what failed. Tell the client why its requests will not be answered.
-    for (const pending of this.pendingClient.values()) {
+    const waiting = [...this.pendingClient.values()];
+    // A request whose answer was being handled when things stopped is no longer in the table. It still needs to hear.
+    if (this.answering) waiting.push(this.answering);
+    this.answering = null;
+    for (const pending of waiting) {
       this.options.toClient(this.errorLine(pending.id, CODE.responseWithheld, `${NAME} stopped: ${error.message}`, "fatal"));
     }
     this.pendingClient.clear();
     for (const resolve of [...this.internal.values()]) resolve(null);
     this.internal.clear();
+  }
+
+  /** The client request whose response is being judged right now, until it has been answered. */
+  private answering: PendingClient | null = null;
+  /** Prompts and resources the proxy removed from a listing. Asking for one by name is refused. */
+  private readonly hiddenPrompts = new Set<string>();
+  private readonly hiddenResources = new Set<string>();
+
+  private promptVerdict(name: string): Verdict {
+    if (this.hiddenPrompts.has(name)) return { ok: false, rule: "prompts.hidden", why: "prompt was hidden from the list by policy" };
+    return this.policy.prompt(name);
+  }
+
+  private resourceVerdict(uri: string): Verdict {
+    if (this.hiddenResources.has(uri)) return { ok: false, rule: "resources.hidden", why: "resource was hidden from the list by policy" };
+    return this.policy.resource(uri);
   }
 
   private fatal(error: Error): void {
@@ -283,6 +327,7 @@ export class Engine {
     const tooBig = this.policy.requestBytes !== null && bytes.length > this.policy.requestBytes;
 
     if (typeof method === "string") {
+      if (Object.hasOwn(message, "result") || Object.hasOwn(message, "error")) return this.refuse(bytes, null, idKey(id) === null ? null : id, CODE.invalidRequest, MIXED);
       if (!hasId) return this.clientNotification(bytes, message, method, tooBig);
       if (idKey(id) === null) {
         return this.refuse(bytes, message, null, CODE.invalidRequest, { ok: false, rule: "framing.id", why: "a request id must be a string or a number" });
@@ -359,7 +404,7 @@ export class Engine {
         target = str("uri");
         if (!this.policy.resourceRulesActive) break;
         if (target === null) return malformed("a string uri");
-        const verdict = this.policy.resource(target);
+        const verdict = this.resourceVerdict(target);
         if (!verdict.ok) return this.refuse(bytes, message, id, CODE.paramsRefused, verdict, { target });
         break;
       }
@@ -367,7 +412,7 @@ export class Engine {
         target = str("name");
         if (!this.policy.promptRulesActive) break;
         if (target === null) return malformed("a string name");
-        const verdict = this.policy.prompt(target);
+        const verdict = this.promptVerdict(target);
         if (!verdict.ok) return this.refuse(bytes, message, id, CODE.paramsRefused, verdict, { target });
         break;
       }
@@ -376,7 +421,7 @@ export class Engine {
         if (isRecord(ref)) {
           const name = own(ref, "name");
           const uri = own(ref, "uri");
-          const verdict = typeof name === "string" ? this.policy.prompt(name) : typeof uri === "string" ? this.policy.resource(uri) : null;
+          const verdict = typeof name === "string" ? this.promptVerdict(name) : typeof uri === "string" ? this.resourceVerdict(uri) : null;
           if (verdict && !verdict.ok) return this.refuse(bytes, message, id, CODE.paramsRefused, verdict);
         }
         break;
@@ -389,7 +434,7 @@ export class Engine {
         if (!Array.isArray(uris)) return malformed("resourceSubscriptions to be an array");
         for (const uri of uris) {
           if (typeof uri !== "string") return malformed("resourceSubscriptions to be strings");
-          const verdict = this.policy.resource(uri);
+          const verdict = this.resourceVerdict(uri);
           if (!verdict.ok) return this.refuse(bytes, message, id, CODE.paramsRefused, verdict, { target: uri });
         }
         break;
@@ -420,7 +465,7 @@ export class Engine {
     });
     this.pendingClient.set(key, { id, method, target, startedAt: Date.now(), progressToken });
     if (progressToken !== null) this.progressTokens.set(progressToken, key);
-    this.options.toServer(serialise(message));
+    this.options.toServer(serialise(shaped(message, REQUEST_SHAPE)));
   }
 
   private forget(key: string): PendingClient | undefined {
@@ -447,7 +492,7 @@ export class Engine {
       extra["cancels"] = logId(pending?.id);
     }
     this.log({ type: "message", dir: "c2s", kind: "notification", method, ...extra, decision: "allowed", bytes: bytes.length, sha256: sha256(bytes), ...this.payload(message) });
-    this.options.toServer(serialise(message));
+    this.options.toServer(serialise(shaped(message, NOTIFICATION_SHAPE)));
   }
 
   /** A response from the client. Only legal as the answer to a request the server sent (2025 revisions). */
@@ -456,13 +501,19 @@ export class Engine {
     const pending = key === null ? undefined : this.pendingServer.get(key);
     if (key === null || !pending) return this.drop("c2s", "response", bytes, "response.unsolicited", "the server did not ask for this");
     this.pendingServer.delete(key);
+    const response = shapedResponse(message);
+    if (response === null) {
+      this.log({ type: "message", dir: "c2s", kind: "response", id: logId(id), method: pending.method, decision: "refused", rule: MIXED.rule, why: MIXED.why, bytes: bytes.length, sha256: sha256(bytes) });
+      this.options.toServer(this.errorLine(id, CODE.responseWithheld, `The client's answer was malformed and ${NAME} withheld it.`, MIXED.rule));
+      return;
+    }
     if (tooBig) {
       this.log({ type: "message", dir: "c2s", kind: "response", id: logId(id), method: pending.method, decision: "refused", rule: "limits.requestBytes", bytes: bytes.length, sha256: sha256(bytes) });
       this.options.toServer(this.errorLine(id, CODE.responseWithheld, `The client's answer was over the size limit and ${NAME} withheld it.`, "limits.requestBytes"));
       return;
     }
     this.log({ type: "message", dir: "c2s", kind: "response", id: logId(id), method: pending.method, decision: "allowed", bytes: bytes.length, sha256: sha256(bytes), ...this.payload(message) });
-    this.options.toServer(serialise(message));
+    this.options.toServer(serialise(response));
   }
 
   // --- the proxy's own tools/list ---------------------------------------------
@@ -557,6 +608,7 @@ export class Engine {
       (error) => {
         const why = `an internal error (${error.message}); the message was not forwarded`;
         const pending = state.answering;
+        this.answering = null;
         if (pending) {
           this.log({ type: "message", dir: "s2c", kind: "response", id: logId(pending.id), method: pending.method, decision: "refused", rule: "internal-error", why, bytes: bytes.length, sha256: sha256(bytes) });
           this.options.toClient(this.errorLine(pending.id, CODE.responseWithheld, `Withheld by ${NAME}: ${why}.`, "internal-error"));
@@ -584,6 +636,7 @@ export class Engine {
     const tooBig = this.policy.responseBytes !== null && bytes.length > this.policy.responseBytes;
 
     if (typeof method === "string") {
+      if (Object.hasOwn(message, "result") || Object.hasOwn(message, "error")) return this.drop("s2c", "invalid", bytes, MIXED.rule, MIXED.why);
       if (hasId) return this.serverRequest(bytes, message, method, id, tooBig);
       return this.serverNotification(bytes, message, method, tooBig);
     }
@@ -629,7 +682,7 @@ export class Engine {
       ...this.payload(message),
     });
     this.pendingServer.set(key, { method });
-    this.options.toClient(serialise(message));
+    this.options.toClient(serialise(shaped(message, REQUEST_SHAPE)));
   }
 
   private serverNotification(bytes: Buffer, message: Json, method: string, tooBig: boolean): void {
@@ -669,7 +722,7 @@ export class Engine {
       sha256: sha256(bytes),
       ...this.payload(message),
     });
-    this.options.toClient(serialise(message));
+    this.options.toClient(serialise(shaped(message, NOTIFICATION_SHAPE)));
   }
 
   private serverResponse(bytes: Buffer, message: Json, id: unknown, tooBig: boolean, answering: (pending: PendingClient) => void): void {
@@ -678,31 +731,34 @@ export class Engine {
       const resolve = this.internal.get(key);
       if (resolve) {
         this.log({ type: "message", dir: "s2c", kind: "response", origin: "proxy", id: logId(id), method: "tools/list", decision: "allowed", bytes: bytes.length, sha256: sha256(bytes) });
-        return resolve(tooBig ? null : message);
+        return resolve(tooBig || shapedResponse(message) === null ? null : message);
       }
     }
     const pending = key === null ? undefined : this.forget(key);
     if (key === null || !pending) return this.drop("s2c", "response", bytes, "response.unsolicited", "no request with this id is in flight");
     answering(pending);
+    this.answering = pending;
 
     const base: Json = { type: "message", dir: "s2c", kind: "response", id: logId(pending.id), method: pending.method, ...(pending.target === null ? {} : { target: pending.target }), ms: Date.now() - pending.startedAt };
     const withhold = (verdict: Verdict): void => {
       this.log({ ...base, type: "message", decision: "refused", rule: verdict.rule, why: verdict.why, bytes: bytes.length, sha256: sha256(bytes) });
       this.options.toClient(this.errorLine(pending.id, CODE.responseWithheld, `Withheld by ${NAME} policy: ${verdict.why}.`, verdict.rule));
+      this.answering = null;
     };
+    if (shapedResponse(message) === null) return withhold(MIXED);
     if (tooBig) {
       return withhold({ ok: false, rule: "limits.responseBytes", why: `the response is ${String(bytes.length)} bytes, over the limit of ${String(this.policy.responseBytes)}` });
     }
 
-    const list = LIST_FIELDS[pending.method];
+    const list = Object.hasOwn(LIST_FIELDS, pending.method) ? LIST_FIELDS[pending.method] : undefined;
     const isHandshake = pending.method === "initialize" || pending.method === "server/discover";
     const result = own(message, "result");
     const error = own(message, "error");
     const extra: Json = {};
     let hiddenCount = 0;
 
-    if (isRecord(error)) {
-      const code = own(error, "code");
+    if (Object.hasOwn(message, "error")) {
+      const code = isRecord(error) ? own(error, "code") : undefined;
       if (typeof code === "number") extra["error"] = code;
     } else if (isRecord(result)) {
       const requests = own(result, "inputRequests");
@@ -757,7 +813,8 @@ export class Engine {
       sha256: sha256(bytes),
       ...this.payload(message),
     });
-    this.options.toClient(serialise(message));
+    this.options.toClient(serialise(shapedResponse(message) ?? message));
+    this.answering = null;
   }
 
   /**
@@ -784,6 +841,11 @@ export class Engine {
       }
       if (own_.name !== "") {
         this.noteHash(list.kind, own_.name, own_.hash);
+        const hiddenSet = list.kind === "prompt" ? this.hiddenPrompts : list.kind === "resource" ? this.hiddenResources : null;
+        if (hiddenSet) {
+          if (verdict.ok) hiddenSet.delete(own_.name);
+          else if (hiddenSet.size < 10_000) hiddenSet.add(own_.name);
+        }
         if (list.kind === "tool") this.catalogue.set(own_.name, { verdict: verdict.ok ? verdict : { ok: false, rule: verdict.rule, why: verdict.why } });
       }
     });

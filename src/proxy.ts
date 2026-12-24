@@ -24,6 +24,8 @@ export interface ProxyOptions {
   warn?: (message: string) => void;
 }
 
+/** How long after the server exits its stdout may keep arriving. */
+const EXIT_DRAIN_MS = 1000;
 const BACKLOG_HIGH_WATER = 256;
 
 /** Exit codes: the server's own, or 1 when the proxy ended the session, or 2 when it never started. */
@@ -148,7 +150,11 @@ export async function runProxy(options: ProxyOptions): Promise<number> {
         void engine.idle().then(() => stdin.resume());
       }
     });
-    stdin.on("end", clientClosed);
+    stdin.on("end", () => {
+      const last = fromClient.flush();
+      if (last && !finished) engine.clientLine(last);
+      clientClosed();
+    });
     stdin.on("error", clientClosed);
     stdout.on("error", () => finish(0, "client stopped reading"));
 
@@ -164,9 +170,24 @@ export async function runProxy(options: ProxyOptions): Promise<number> {
       warn(`could not start ${options.command}: ${error.message}`);
       finish(EXIT_NOT_STARTED, `could not start: ${error.message}`);
     });
-    // `close` fires after the exit and after stdout has been read to the end.
-    child.once("close", (code, signal) => {
-      finish(code ?? (signal === null ? 0 : EXIT_FATAL), `server exited (${signal ?? `code ${String(code)}`})`);
+    child.stdout?.once("end", () => {
+      const last = fromServer.flush();
+      if (last && !finished) engine.serverLine(last);
+    });
+    const serverGone = (code: number | null, signal: NodeJS.Signals | null): void => {
+      if (finished) return;
+      const reason = `server exited (${signal ?? `code ${String(code)}`})`;
+      // Whatever was still waiting will never be answered by the server. Say so, then go.
+      engine.abort(new Error("the server exited"));
+      finish(code ?? (signal === null ? 0 : EXIT_FATAL), reason);
+    };
+    // `close` fires after the exit and after stdout has been read to the end. That is the normal path.
+    child.once("close", serverGone);
+    // But `close` waits for every holder of the pipe. A server that exits and leaves a helper holding its stdout
+    // would keep this proxy alive with requests nobody can answer. Give the pipe a moment to drain, then stop.
+    child.once("exit", (code, signal) => {
+      const timer = setTimeout(() => serverGone(code, signal), EXIT_DRAIN_MS);
+      timer.unref();
     });
   });
 }

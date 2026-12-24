@@ -15,4 +15,4 @@ First release. stdio servers only.
 - Append-only JSONL audit log of every message and decision, hashes and sizes by default.
 - `report` subcommand: list what a policy would show and hide without calling anything.
 - Both protocol eras: the 2025 `initialize` handshake and 2026-07-28 per-request metadata.
-- Every message is re-serialised from the value that was judged, in both directions.
+- Every message is re-serialised from the value that was judged, in both directions, with only the members its kind may have.

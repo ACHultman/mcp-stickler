@@ -132,7 +132,7 @@ The full reference, including the policy file, is [docs/policy.md](docs/policy.m
 
 A few things worth knowing:
 
-- **With any tool rule on, the callable set is the shown set.** A call must name exactly a tool the server listed and the policy left visible. A deny list for `write_file` is not defeated by a server that also answers to `Write_File`.
+- **With any tool rule on, the callable set is the shown set.** A call must name exactly a tool the server listed and the policy left visible. A deny list for `write_file` is not defeated by a server that also answers to `Write_File`. Prompts and resources are matched by name instead, which is weaker; use allow lists for those.
 - **Redaction covers eleven formats** with fixed prefixes: PEM private keys, AWS access key IDs, GitHub, GitLab, Slack, Stripe, Anthropic, OpenAI, Google and npm tokens. `mcp-stickler formats` lists them. It does not catch AWS secret keys, JWTs, passwords, or anything encoded. It is for the tool that reads a `.env` by accident.
 - **Methods I do not know are refused by default**, in both directions, with an error that names the flag to allow them. Otherwise an extension method could be a second way to run a tool. The tasks methods are in this category.
 - **Descriptions pass through as the server wrote them.** I do not truncate them (cutting a sentence can change its meaning) or scan them for injection (I could not tell you what that guarantees). Hidden tools contribute no text at all, definition hashes are logged so changes show, and two mechanical refusals are available: definitions over a size, and definitions containing invisible or bidirectional control characters.
@@ -168,16 +168,16 @@ On an M-series Mac with Node 24, measured by `npm run bench` against a trivial s
 
 | | Direct | Through the proxy | With every check and the log on |
 |---|---|---|---|
-| Small `tools/call`, median round trip | 13 µs | 36 µs | 45 µs |
-| 1 MB text result | 1.1 ms | 3.0 ms | 3.8 ms |
-| 16 MB text result | 13.7 ms | 37.9 ms | 60.9 ms |
-| 2.6 MB of JSON numbers (50,000 rows) | 7.5 ms | 65.0 ms | 68.0 ms |
+| Small `tools/call`, median round trip | 12 µs | 33 µs | 48 µs |
+| 1 MB text result | 0.8 ms | 2.1 ms | 3.4 ms |
+| 16 MB text result | 11.5 ms | 33.0 ms | 51.2 ms |
+| 2.6 MB of JSON numbers (50,000 rows) | 7.0 ms | 59.1 ms | 62.5 ms |
 
-About 25 to 30 microseconds a call. Large text passes at 250 to 400 MB/s. Number-heavy results are the slow case, around 40 MB/s, because every number's original text is kept so that re-serialising cannot change a digit.
+About 20 to 35 microseconds a call. Large text passes at 300 to 480 MB/s. Number-heavy results are the slow case, around 45 MB/s, because every number's original text is kept so that re-serialising cannot change a digit.
 
 ## How it was checked
 
-[docs/verification.md](docs/verification.md) maps each claim to its test. In short: unit tests, property tests over random interleavings with an independent oracle, fuzzing of the parser, a hostile fixture server driven through a real process on both protocol eras, the official SDK client in each negotiation mode, and mutation checks that the tests fail when the enforcement is removed. It was also run in read-only mode around the reference filesystem server and four of my own servers, and `mcp-pedant` reports the same findings for a server wrapped and unwrapped.
+[docs/verification.md](docs/verification.md) maps each claim to its test. In short: unit tests, property tests over random interleavings with an independent oracle, fuzzing of the parser, a hostile fixture server driven through a real process on both protocol eras, the official SDK client in each negotiation mode, and 26 mutation checks that the tests fail when a piece of enforcement is removed. A separate adversarial review found nine things, which are fixed and listed. It was also run in read-only mode around the reference filesystem server and four of my own servers, and `mcp-pedant` reports the same findings for a server wrapped and unwrapped.
 
 ## Prior art
 

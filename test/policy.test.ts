@@ -187,6 +187,31 @@ describe("argument guards", () => {
     expect(check("link/not-yet-created.txt")).toBe(false);
   });
 
+  it.skipIf(!symlinks)("applies .. to where a symlink leads, as the kernel does, not to the text", () => {
+    // root/away -> outside/deep, so root/away/../secret.txt is outside/secret.txt.
+    mkdirSync(path.join(outside, "deep"), { recursive: true });
+    symlinkSync(path.join(outside, "deep"), path.join(root, "away"), "dir");
+    expect(check("away/../secret.txt")).toBe(false);
+    expect(check(`${root}${path.sep}away${path.sep}..${path.sep}secret.txt`)).toBe(false);
+    // And .. that stays inside still works.
+    mkdirSync(path.join(root, "sub"), { recursive: true });
+    expect(check("sub/../a.txt")).toBe(true);
+    expect(check("not-there/../a.txt")).toBe(true);
+    expect(check("not-there/../../outside/secret.txt")).toBe(false);
+  });
+
+  it.skipIf(!symlinks)("refuses a symlink whose target does not exist yet", () => {
+    symlinkSync(path.join(outside, "to-be-created.txt"), path.join(root, "dangling"), "file");
+    expect(check("dangling")).toBe(false);
+    expect(check(path.join(root, "dangling"))).toBe(false);
+  });
+
+  it("refuses a path with whitespace at either end", () => {
+    expect(check(" a.txt")).toBe(false);
+    expect(check("a.txt\n")).toBe(false);
+    expect(check(" file:///etc/passwd")).toBe(false);
+  });
+
   it("checks every string under a matching key, at any depth, and ignores other keys", () => {
     const outsidePath = path.join(outside, "x");
     expect(policy.arguments("t", { paths: ["a", outsidePath] }).ok).toBe(false);
@@ -372,6 +397,59 @@ describe("resource URIs spelled another way", () => {
   it("documented limit: a different URI structure for the same thing is not recognised by a deny list", () => {
     const policy = new Policy(validatePolicy({ resources: { deny: ["note://secret/*"] } }, "test"));
     expect(policy.resource("note:/secret/1").ok).toBe(true);
+  });
+});
+
+describe("review findings", () => {
+  it("an empty allow list is an error, not an allow-everything", () => {
+    expect(() => validatePolicy({ tools: { allow: [] } }, "test")).toThrow(/empty/);
+    expect(() => validatePolicy({ prompts: { allow: [] } }, "test")).toThrow(/empty/);
+    expect(() => validatePolicy({ tools: { deny: [] } }, "test")).not.toThrow();
+  });
+
+  it("a resource URI with characters a URL parser deletes is refused", () => {
+    const policy = new Policy(validatePolicy({ resources: { deny: ["note://secret/*"], allow: ["note://*", "file:///project/*"] } }, "test"));
+    for (const uri of ["note://sec\tret/1", "note://secret\n/1", "file:///project/.\t./etc/passwd", "note://sec%09ret/1", "note://a\u007fb"]) {
+      expect(policy.resource(uri), JSON.stringify(uri)).toMatchObject({ ok: false, rule: "resources.uri" });
+    }
+  });
+
+  it("a URL whose host has characters other parsers stop at is refused", () => {
+    const rule = { hosts: [parseHostEntry("*.allowed.com") as HostEntry], schemes: ["https"] };
+    expect(checkUrl("https://api.allowed.com/x", rule)).toBeNull();
+    for (const url of ["https://evil.com;.allowed.com/", "https://evil.com'.allowed.com/", "https://evil.com{.allowed.com/", "https://evil.com%3b.allowed.com/", "https://evil.com_.allowed.com/"]) {
+      expect(checkUrl(url, rule), url).not.toBeNull();
+    }
+  });
+
+  it("redaction catches a token that follows an escape code, a literal backslash-n or a percent escape", () => {
+    const token = `ghp_${"a1B2".repeat(9)}`;
+    for (const text of [`\u001b[32m${token}`, `line1\\n${token}`, `token%3D${token}`, `x${token}`]) {
+      const hits = new Map<string, number>();
+      expect(redactText(text, hits), JSON.stringify(text)).not.toContain(token);
+    }
+    // The two upper-case prefixes still need not to be mid-word.
+    expect(containsSecret("XXAKIAIOSFODNN7EXAMPLE and more text")).toBe(false);
+    expect(containsSecret("KEY\\nAKIAIOSFODNN7EXAMPLE")).toBe(false);
+    expect(containsSecret("KEY=AKIAIOSFODNN7EXAMPLE and more")).toBe(true);
+  });
+
+  it("private key blocks: found, bounded, and linear in hostile input", () => {
+    const key = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXk\n-----END OPENSSH PRIVATE KEY-----";
+    const hits = new Map<string, number>();
+    expect(redactText(`a ${key} b ${key} c`, hits)).toBe("a [redacted:private-key] b [redacted:private-key] c");
+    expect(hits.get("private-key")).toBe(2);
+    // A certificate footer in between does not end the block early or hide it.
+    expect(redactText("-----BEGIN PRIVATE KEY-----\nAAAA\n-----END CERTIFICATE-----\nBBBB\n-----END PRIVATE KEY-----", new Map())).toBe("[redacted:private-key]");
+    // A header with no footer within 20,000 characters is left alone.
+    const far = `-----BEGIN PRIVATE KEY-----${"x".repeat(30_000)}-----END PRIVATE KEY-----`;
+    expect(redactText(far, new Map())).toBe(far);
+    // Two megabytes of headers used to take about two seconds.
+    const hostile = "-----BEGIN PRIVATE KEY-----".repeat(80_000) + "-----END PRIVATE KEY-----";
+    const started = performance.now();
+    containsSecret(hostile);
+    redactText(hostile, new Map());
+    expect(performance.now() - started).toBeLessThan(500);
   });
 });
 

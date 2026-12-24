@@ -412,6 +412,43 @@ describe("process lifecycle", () => {
     expect(alive(pid)).toBe(false);
   });
 
+  it("a last line with no newline is still answered", () => {
+    const run = spawnSync(process.execPath, [CLI, "--read-only", "--", process.execPath, FIXTURE], { input: '{"jsonrpc":"2.0","id":1,"method":"ping"}\n{"jsonrpc":"2.0","id":2,"method":"x-vendor/execute"}', encoding: "utf8" });
+    const lines = run.stdout.trim().split("\n").map((line) => JSON.parse(line) as Json);
+    expect(lines.map((line) => line["id"]).sort()).toEqual([1, 2]);
+    expect(errorOf(lines.find((line) => line["id"] === 2) as Json)["code"]).toBe(-32601);
+  });
+
+  it("a server that exits while something else holds its stdout does not leave the proxy hanging", async () => {
+    const s = proxy([], { modes: ["die-holding-stdout"] });
+    await legacyHandshake(s);
+    const started = Date.now();
+    const answer = await s.request("ping");
+    expect(errorOf(answer)["message"]).toMatch(/stopped: the server exited/);
+    const { code } = await s.exited;
+    expect(code).toBe(3);
+    expect(Date.now() - started).toBeLessThan(5000);
+    expect(s.log().at(-1)).toMatchObject({ type: "end", exitCode: 3 });
+    const helper = s.calls().find((entry) => entry["kind"] === "helper")?.["pid"] as number;
+    try {
+      process.kill(helper, "SIGKILL");
+    } catch {
+      // Already gone with the server's process group.
+    }
+  });
+
+  it.skipIf(process.platform === "win32")("SIGQUIT and SIGHUP take the server along as well", async () => {
+    for (const signal of ["SIGQUIT", "SIGHUP"] as const) {
+      const s = proxy(["--read-only"], { modes: ["ignore-eof"] });
+      await legacyHandshake(s);
+      const pid = fixturePid(s);
+      s.child.kill(signal);
+      await s.exited;
+      await sleep(200);
+      expect(alive(pid), signal).toBe(false);
+    }
+  });
+
   it("the server's own exit code is the proxy's", async () => {
     const s = proxy([], { command: [process.execPath, "-e", "setTimeout(() => process.exit(3), 50)"] });
     expect((await s.exited).code).toBe(3);
@@ -430,6 +467,10 @@ describe("failing closed before anything starts", () => {
     ["a policy file with an unknown key", (dir) => (writeFileSync(path.join(dir, "p.json"), '{"readOnly":true,"tool":{"deny":["x"]}}'), ["--config", path.join(dir, "p.json")])],
     ["a policy file that is missing", (dir) => ["--config", path.join(dir, "absent.json")],],
     ["an unknown flag", () => ["--readonly"]],
+    ["an allow list that came out empty", () => ["--allow-tool", ""]],
+    ["an allow list of only commas", () => ["--read-only", "--allow-prompt", " , "]],
+    ["an empty resource glob", () => ["--allow-resource", ""]],
+    ["a policy file with an empty allow list", (dir) => (writeFileSync(path.join(dir, "p.json"), '{"tools":{"allow":[]}}'), ["--config", path.join(dir, "p.json")])],
     ["a log destination that cannot be opened", (dir) => ["--log", dir]],
     ["a path root that does not exist", (dir) => ["--path-arg", "path", "--path-root", path.join(dir, "nope")]],
     ["a deny pattern that does not compile", () => ["--deny-arg-pattern", "("]],

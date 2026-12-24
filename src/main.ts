@@ -105,11 +105,20 @@ function parseBytes(flag: string, text: string): number {
   return value;
 }
 
-function commaList(text: string): string[] {
-  return text
+function commaList(text: string, flag: string): string[] {
+  const items = text
     .split(",")
     .map((part) => part.trim())
     .filter((part) => part.length > 0);
+  // `--allow-tool "$UNSET"` must not quietly become "no allow list".
+  if (items.length === 0) throw new UsageError(`${flag} was given nothing. An empty list is not a rule; I will not guess what was meant.`);
+  return items;
+}
+
+/** A resource URI glob. Not split on commas, because URIs contain them. */
+function oneGlob(text: string, flag: string): string[] {
+  if (text.trim().length === 0) throw new UsageError(`${flag} was given nothing. An empty glob is not a rule; I will not guess what was meant.`);
+  return [text];
 }
 
 export function parseArgs(argv: string[]): Parsed {
@@ -174,28 +183,28 @@ export function parseArgs(argv: string[]): Parsed {
         flags.readOnly = true;
         break;
       case "--allow-tool":
-        addTo("tools", "allow", commaList(value(arg)));
+        addTo("tools", "allow", commaList(value(arg), arg));
         break;
       case "--deny-tool":
-        addTo("tools", "deny", commaList(value(arg)));
+        addTo("tools", "deny", commaList(value(arg), arg));
         break;
       case "--allow-resource":
-        addTo("resources", "allow", [value(arg)]);
+        addTo("resources", "allow", oneGlob(value(arg), arg));
         break;
       case "--deny-resource":
-        addTo("resources", "deny", [value(arg)]);
+        addTo("resources", "deny", oneGlob(value(arg), arg));
         break;
       case "--allow-prompt":
-        addTo("prompts", "allow", commaList(value(arg)));
+        addTo("prompts", "allow", commaList(value(arg), arg));
         break;
       case "--deny-prompt":
-        addTo("prompts", "deny", commaList(value(arg)));
+        addTo("prompts", "deny", commaList(value(arg), arg));
         break;
       case "--allow-method":
-        addTo("methods", "allow", commaList(value(arg)));
+        addTo("methods", "allow", commaList(value(arg), arg));
         break;
       case "--deny-method":
-        addTo("methods", "deny", commaList(value(arg)));
+        addTo("methods", "deny", commaList(value(arg), arg));
         break;
       case "--unknown-methods": {
         const mode = value(arg);
@@ -204,19 +213,19 @@ export function parseArgs(argv: string[]): Parsed {
         break;
       }
       case "--path-arg":
-        pathArgs.push(...commaList(value(arg)));
+        pathArgs.push(...commaList(value(arg), arg));
         break;
       case "--path-root":
         pathRoots.push(path.resolve(value(arg)));
         break;
       case "--url-arg":
-        urlArgs.push(...commaList(value(arg)));
+        urlArgs.push(...commaList(value(arg), arg));
         break;
       case "--url-host":
-        urlHosts.push(...commaList(value(arg)));
+        urlHosts.push(...commaList(value(arg), arg));
         break;
       case "--url-scheme":
-        urlSchemes.push(...commaList(value(arg)));
+        urlSchemes.push(...commaList(value(arg), arg));
         break;
       case "--deny-arg-pattern":
         denyPatterns.push(value(arg));
@@ -259,7 +268,7 @@ export function parseArgs(argv: string[]): Parsed {
         break;
       }
       case "--pass-env":
-        parsed.passEnv.push(...commaList(value(arg)));
+        parsed.passEnv.push(...commaList(value(arg), arg));
         break;
       case "--pass-all-env":
         parsed.passAllEnv = true;
