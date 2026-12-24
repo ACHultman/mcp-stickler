@@ -33,16 +33,11 @@ export function decodeUtf8(bytes: Uint8Array): string | null {
   }
 }
 
-/** Plain `JSON.parse`. Fast. Use for messages that will be forwarded as the bytes they arrived in. */
-export function parseFast(text: string): unknown {
-  return JSON.parse(text);
-}
-
 /**
  * Parse so that `serialise` gives back the same numbers. A number whose
  * canonical form differs from its source text is kept as a raw JSON fragment.
- * Slower than `parseFast` on number-heavy input; use it only for messages that
- * will be re-serialised.
+ * Slower than plain `JSON.parse` on number-heavy input, because the reviver
+ * runs once per value.
  */
 export function parseLossless(text: string): unknown {
   return lenientParse(text, (_key, value, context) => {

@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { AuditFailure, sha256, type AuditRecord, type AuditSink, type Decision } from "./audit.js";
-import { decodeUtf8, isRawNumber, isRecord, mapStrings, own, parseFast, parseLossless, serialise, someString, type Json } from "./json.js";
+import { decodeUtf8, isRawNumber, isRecord, mapStrings, own, parseLossless, serialise, someString, type Json } from "./json.js";
 import type { EntryKind, EntryVerdict, Policy, Verdict } from "./policy.js";
 import { containsSecret, redactText } from "./secrets.js";
 import { NAME } from "./version.js";
@@ -10,14 +10,12 @@ import { NAME } from "./version.js";
  * bytes out to either side. Everything that can be tested without a child
  * process lives here, and the property tests drive this class directly.
  *
- * Two rules shape the code.
- *
- * Client to server: what is forwarded is a re-serialisation of the value that
- * was checked, never the client's bytes. See "Parser differentials" in
- * docs/threat-model.md.
- *
- * Server to client: a message the proxy did not change is forwarded as the
- * bytes that arrived. A message it filtered or redacted is re-serialised.
+ * One rule shapes the code: nothing is forwarded as the bytes that arrived.
+ * Every message, in both directions, is parsed, judged, and re-serialised from
+ * the value that was judged. A message with duplicate keys, odd escapes or
+ * anything else two parsers might read differently reaches the other side in
+ * one unambiguous form. Numbers keep their original text. See "Parser
+ * differentials" in docs/threat-model.md.
  */
 
 export interface EngineOptions {
@@ -28,7 +26,7 @@ export interface EngineOptions {
   /** One complete line for the server, without the newline. */
   toServer(line: string): void;
   /** One complete line for the client, without the newline. */
-  toClient(line: Buffer | string): void;
+  toClient(line: string): void;
   /** The proxy can no longer do its job (the audit log failed). Nothing more will be forwarded. */
   onFatal(error: Error): void;
   /** How long the proxy waits for its own `tools/list`. */
@@ -123,16 +121,25 @@ export class Engine {
     this.audit.write(record);
   }
 
-  private fatal(error: Error): void {
+  /**
+   * Stop for good. In-flight requests are told why; nothing is forwarded after
+   * this in either direction.
+   */
+  abort(error: Error): void {
     if (this.dead) return;
     this.dead = true;
-    // No audit record is possible. Tell the client why its requests will not be answered.
+    // No audit record is possible if the log is what failed. Tell the client why its requests will not be answered.
     for (const pending of this.pendingClient.values()) {
       this.options.toClient(this.errorLine(pending.id, CODE.responseWithheld, `${NAME} stopped: ${error.message}`, "fatal"));
     }
     this.pendingClient.clear();
-    for (const resolve of this.internal.values()) resolve(null);
+    for (const resolve of [...this.internal.values()]) resolve(null);
     this.internal.clear();
+  }
+
+  private fatal(error: Error): void {
+    if (this.dead) return;
+    this.abort(error);
     this.options.onFatal(error);
   }
 
@@ -565,7 +572,7 @@ export class Engine {
     if (text === null) return this.drop("s2c", "invalid", bytes, "framing.utf8", "the line is not valid UTF-8");
     let message: unknown;
     try {
-      message = parseFast(text);
+      message = parseLossless(text);
     } catch {
       return this.drop("s2c", "invalid", bytes, "framing.json", "the line is not JSON (a server must write only MCP messages to stdout)");
     }
@@ -573,51 +580,32 @@ export class Engine {
 
     const method = own(message, "method");
     const hasId = Object.hasOwn(message, "id");
-    let id = own(message, "id");
-    if (typeof id === "number" && !Number.isSafeInteger(id)) {
-      // Too big or fractional: read it again with its digits intact.
-      const exact = parseLossless(text);
-      if (isRecord(exact)) id = own(exact, "id");
-    }
+    const id = own(message, "id");
     const tooBig = this.policy.responseBytes !== null && bytes.length > this.policy.responseBytes;
 
     if (typeof method === "string") {
-      if (hasId) return this.serverRequest(bytes, text, message, method, id, tooBig);
-      return this.serverNotification(bytes, text, message, method, tooBig);
+      if (hasId) return this.serverRequest(bytes, message, method, id, tooBig);
+      return this.serverNotification(bytes, message, method, tooBig);
     }
-    if (hasId && (Object.hasOwn(message, "result") || Object.hasOwn(message, "error"))) return this.serverResponse(bytes, text, message, id, tooBig, answering);
+    if (hasId && (Object.hasOwn(message, "result") || Object.hasOwn(message, "error"))) return this.serverResponse(bytes, message, id, tooBig, answering);
     this.drop("s2c", "invalid", bytes, "framing.jsonrpc", "the line is not a request, a notification or a response");
   }
 
-  /** Redact if asked to. Returns the line to send: the original bytes when nothing changed. */
-  private finish(bytes: Buffer, text: string, message: Json, alreadyLossless: boolean, changed: boolean): { line: Buffer | string; message: Json; redactions: Json | null } {
-    let current = message;
-    let redactions: Json | null = null;
-    if (this.policy.redactSecrets) {
-      const parts = ["result", "error", "params"].map((part) => own(current, part));
-      if (parts.some((part) => someString(part, containsSecret))) {
-        if (!alreadyLossless) {
-          const again = parseLossless(text);
-          if (!isRecord(again)) throw new Error("message changed shape between parses");
-          current = again;
-        }
-        const hits = new Map<string, number>();
-        for (const part of ["result", "error", "params"]) {
-          if (Object.hasOwn(current, part)) {
-            const mapped = mapStrings(current[part], (value) => redactText(value, hits));
-            if (mapped.changed > 0) current[part] = mapped.value;
-          }
-        }
-        if (hits.size > 0) {
-          redactions = Object.fromEntries(hits);
-          changed = true;
-        }
-      }
+  /** Redact if asked to, in place. Returns what was replaced, by format, or null. */
+  private redact(message: Json): Json | null {
+    if (!this.policy.redactSecrets) return null;
+    const parts = ["result", "error", "params"];
+    if (!parts.some((part) => someString(own(message, part), containsSecret))) return null;
+    const hits = new Map<string, number>();
+    for (const part of parts) {
+      if (!Object.hasOwn(message, part)) continue;
+      const mapped = mapStrings(message[part], (value) => redactText(value, hits));
+      if (mapped.changed > 0) message[part] = mapped.value;
     }
-    return { line: changed ? serialise(current) : bytes, message: current, redactions };
+    return hits.size > 0 ? Object.fromEntries(hits) : null;
   }
 
-  private serverRequest(bytes: Buffer, text: string, message: Json, method: string, id: unknown, tooBig: boolean): void {
+  private serverRequest(bytes: Buffer, message: Json, method: string, id: unknown, tooBig: boolean): void {
     const key = idKey(id);
     const answer = (verdict: Verdict): void => {
       this.log({ type: "message", dir: "s2c", kind: "request", ...(key === null ? {} : { id: logId(id) }), method, decision: "refused", rule: verdict.rule, why: verdict.why, bytes: bytes.length, sha256: sha256(bytes) });
@@ -627,24 +615,24 @@ export class Engine {
     if (tooBig) return answer({ ok: false, rule: "limits.responseBytes", why: "the request is over the size limit" });
     const verdict = this.policy.method(method, "s2c", "request");
     if (!verdict.ok) return answer(verdict);
-    const done = this.finish(bytes, text, message, false, false);
+    const redactions = this.redact(message);
     this.log({
       type: "message",
       dir: "s2c",
       kind: "request",
       id: logId(id),
       method,
-      decision: done.redactions ? "redacted" : "allowed",
-      ...(done.redactions ? { redactions: done.redactions } : {}),
+      decision: redactions ? "redacted" : "allowed",
+      ...(redactions ? { redactions } : {}),
       bytes: bytes.length,
       sha256: sha256(bytes),
-      ...this.payload(done.message),
+      ...this.payload(message),
     });
     this.pendingServer.set(key, { method });
-    this.options.toClient(done.line);
+    this.options.toClient(serialise(message));
   }
 
-  private serverNotification(bytes: Buffer, text: string, message: Json, method: string, tooBig: boolean): void {
+  private serverNotification(bytes: Buffer, message: Json, method: string, tooBig: boolean): void {
     if (tooBig) return this.drop("s2c", "notification", bytes, "limits.responseBytes", "the notification is over the response size limit", { method });
     const verdict = this.policy.method(method, "s2c", "notification");
     if (!verdict.ok) return this.drop("s2c", "notification", bytes, verdict.rule, verdict.why, { method });
@@ -655,17 +643,13 @@ export class Engine {
       this.catalogueFresh = false;
       this.catalogueGeneration += 1;
     } else if (method === "notifications/progress") {
-      const token = isRecord(params) ? own(params, "progressToken") : undefined;
-      if ((typeof token !== "string" && typeof token !== "number") || !this.progressTokens.has(String(token))) {
+      const raw = isRecord(params) ? own(params, "progressToken") : undefined;
+      const token = typeof raw === "string" || typeof raw === "number" ? String(raw) : isRawNumber(raw) ? rawText(raw) : null;
+      if (token === null || !this.progressTokens.has(token)) {
         return this.drop("s2c", "notification", bytes, "progress.unknown", "the progress token belongs to no request that is in flight", { method });
       }
     } else if (method === "notifications/cancelled") {
-      let requestId = isRecord(params) ? own(params, "requestId") : undefined;
-      if (typeof requestId === "number" && !Number.isSafeInteger(requestId)) {
-        const exact = parseLossless(text);
-        const exactParams = isRecord(exact) ? own(exact, "params") : undefined;
-        if (isRecord(exactParams)) requestId = own(exactParams, "requestId");
-      }
+      const requestId = isRecord(params) ? own(params, "requestId") : undefined;
       const key = idKey(requestId);
       // A server may cancel a request it sent, or end a subscription stream. Nothing else.
       if (key !== null && this.pendingServer.has(key)) this.pendingServer.delete(key);
@@ -673,30 +657,28 @@ export class Engine {
       else return this.drop("s2c", "notification", bytes, "cancel.unknown", "the cancellation names nothing the server may cancel", { method });
     }
 
-    const done = this.finish(bytes, text, message, false, false);
+    const redactions = this.redact(message);
     this.log({
       type: "message",
       dir: "s2c",
       kind: "notification",
       method,
-      decision: done.redactions ? "redacted" : "allowed",
-      ...(done.redactions ? { redactions: done.redactions } : {}),
+      decision: redactions ? "redacted" : "allowed",
+      ...(redactions ? { redactions } : {}),
       bytes: bytes.length,
       sha256: sha256(bytes),
-      ...this.payload(done.message),
+      ...this.payload(message),
     });
-    this.options.toClient(done.line);
+    this.options.toClient(serialise(message));
   }
 
-  private serverResponse(bytes: Buffer, text: string, fast: Json, id: unknown, tooBig: boolean, answering: (pending: PendingClient) => void): void {
+  private serverResponse(bytes: Buffer, message: Json, id: unknown, tooBig: boolean, answering: (pending: PendingClient) => void): void {
     const key = idKey(id);
     if (key !== null) {
       const resolve = this.internal.get(key);
       if (resolve) {
         this.log({ type: "message", dir: "s2c", kind: "response", origin: "proxy", id: logId(id), method: "tools/list", decision: "allowed", bytes: bytes.length, sha256: sha256(bytes) });
-        // Lossless, so definition hashes match the ones computed for a client's own listing.
-        const exact = tooBig ? null : parseLossless(text);
-        return resolve(isRecord(exact) ? exact : null);
+        return resolve(tooBig ? null : message);
       }
     }
     const pending = key === null ? undefined : this.forget(key);
@@ -714,17 +696,9 @@ export class Engine {
 
     const list = LIST_FIELDS[pending.method];
     const isHandshake = pending.method === "initialize" || pending.method === "server/discover";
-    const lossless = list !== undefined || isHandshake;
-    let message = fast;
-    if (lossless) {
-      const exact = parseLossless(text);
-      if (!isRecord(exact)) throw new Error("message changed shape between parses");
-      message = exact;
-    }
     const result = own(message, "result");
     const error = own(message, "error");
     const extra: Json = {};
-    let changed = false;
     let hiddenCount = 0;
 
     if (isRecord(error)) {
@@ -749,7 +723,6 @@ export class Engine {
         const judged = this.judgeList(result, list);
         if (judged) {
           hiddenCount = judged.hidden.length;
-          changed = hiddenCount > 0;
           extra["shown"] = judged.shown.slice(0, MAX_NAMES_LOGGED);
           if (hiddenCount > 0) extra["hidden"] = judged.hidden.slice(0, MAX_NAMES_LOGGED);
         }
@@ -762,7 +735,6 @@ export class Engine {
           extra["instructions"] = { sha256: hash, bytes: Buffer.byteLength(instructions), ...(verdict.ok ? {} : { stripped: verdict.rule }) };
           if (!verdict.ok) {
             delete result["instructions"];
-            changed = true;
             hiddenCount = 1;
           }
         }
@@ -773,19 +745,19 @@ export class Engine {
       }
     }
 
-    const done = this.finish(bytes, text, message, lossless, changed);
-    const decision: Decision = hiddenCount > 0 ? "hidden" : done.redactions ? "redacted" : "allowed";
+    const redactions = this.redact(message);
+    const decision: Decision = hiddenCount > 0 ? "hidden" : redactions ? "redacted" : "allowed";
     this.log({
       ...base,
       type: "message",
       ...extra,
       decision,
-      ...(done.redactions ? { redactions: done.redactions } : {}),
+      ...(redactions ? { redactions } : {}),
       bytes: bytes.length,
       sha256: sha256(bytes),
-      ...this.payload(done.message),
+      ...this.payload(message),
     });
-    this.options.toClient(done.line);
+    this.options.toClient(serialise(message));
   }
 
   /**

@@ -49,7 +49,8 @@ export interface Harness {
   policy: Policy;
   toServer: Json[];
   toClient: Json[];
-  rawToClient: (Buffer | string)[];
+  rawToClient: string[];
+  rawToServer: string[];
   audit: MemoryAudit;
   fatal: Error[];
   client(message: unknown): void;
@@ -66,17 +67,21 @@ export function harness(input: PolicyInput = {}, options: { audit?: AuditSink; l
   const audit = new MemoryAudit();
   const toServer: Json[] = [];
   const toClient: Json[] = [];
-  const rawToClient: (Buffer | string)[] = [];
+  const rawToClient: string[] = [];
+  const rawToServer: string[] = [];
   const fatal: Error[] = [];
   const engine = new Engine({
     policy,
     audit: options.audit ?? audit,
     ...(options.logPayloads ? { logPayloads: true } : {}),
     listTimeoutMs: options.listTimeoutMs ?? 200,
-    toServer: (line) => toServer.push(JSON.parse(line) as Json),
+    toServer: (line) => {
+      rawToServer.push(line);
+      toServer.push(JSON.parse(line) as Json);
+    },
     toClient: (line) => {
       rawToClient.push(line);
-      toClient.push(JSON.parse(line.toString()) as Json);
+      toClient.push(JSON.parse(line) as Json);
     },
     onFatal: (error) => fatal.push(error),
   });
@@ -87,6 +92,7 @@ export function harness(input: PolicyInput = {}, options: { audit?: AuditSink; l
     toServer,
     toClient,
     rawToClient,
+    rawToServer,
     audit,
     fatal,
     client: (message) => engine.clientLine(bytes(JSON.stringify(message))),
@@ -139,14 +145,14 @@ export function startProxy(flags: string[], options: { modes?: string[]; fixture
   const args = [CLI, ...flags, ...(options.log === false ? [] : ["--log", logFile]), "--env", `FIXTURE_CALLS=${callsFile}`, "--env", `FIXTURE_MODE=${(options.modes ?? []).join(",")}`, "--", ...command];
   const child = spawn(process.execPath, args, { stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, ...options.env } });
   let stderr = "";
-  child.stderr.setEncoding("utf8");
-  child.stderr.on("data", (chunk: string) => (stderr += chunk));
+  child.stderr?.setEncoding("utf8");
+  child.stderr?.on("data", (chunk: string) => (stderr += chunk));
   const received: Json[] = [];
   const rawLines: string[] = [];
   const waiters: { predicate: (message: Json) => boolean; resolve: (message: Json) => void }[] = [];
   let buffer = "";
-  child.stdout.setEncoding("utf8");
-  child.stdout.on("data", (chunk: string) => {
+  child.stdout?.setEncoding("utf8");
+  child.stdout?.on("data", (chunk: string) => {
     buffer += chunk;
     for (let newline = buffer.indexOf("\n"); newline >= 0; newline = buffer.indexOf("\n")) {
       const line = buffer.slice(0, newline);
@@ -163,7 +169,7 @@ export function startProxy(flags: string[], options: { modes?: string[]; fixture
       }
     }
   });
-  child.stdin.on("error", () => undefined);
+  child.stdin?.on("error", () => undefined);
   const exited = new Promise<{ code: number | null; signal: string | null }>((resolve) => child.once("exit", (code, signal) => resolve({ code, signal })));
   let nextId = 1000;
   const waitFor = (predicate: (message: Json) => boolean, ms = 8000): Promise<Json> => {
@@ -180,7 +186,7 @@ export function startProxy(flags: string[], options: { modes?: string[]; fixture
       });
     });
   };
-  const send = (message: unknown): void => void child.stdin.write(`${JSON.stringify(message)}\n`);
+  const send = (message: unknown): void => void child.stdin?.write(`${JSON.stringify(message)}\n`);
   return {
     child,
     dir,
@@ -190,7 +196,7 @@ export function startProxy(flags: string[], options: { modes?: string[]; fixture
     received,
     rawLines,
     send,
-    sendRaw: (text) => void child.stdin.write(text),
+    sendRaw: (text) => void child.stdin?.write(text),
     request: (method, params, id) => {
       const requestId = id ?? nextId++;
       send({ jsonrpc: "2.0", id: requestId, method, ...(params ? { params } : {}) });
@@ -200,7 +206,7 @@ export function startProxy(flags: string[], options: { modes?: string[]; fixture
     calls: () => readJsonl(callsFile),
     log: () => readJsonl(logFile),
     close: () => {
-      child.stdin.end();
+      child.stdin?.end();
       return exited;
     },
     exited,

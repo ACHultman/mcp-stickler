@@ -284,7 +284,7 @@ describe("correlation", () => {
     h.clientRaw('{"jsonrpc":"2.0","id":9007199254740992,"method":"ping"}');
     expect(h.toServer).toHaveLength(2);
     h.serverRaw('{"jsonrpc":"2.0","id":9007199254740993,"result":{"which":"odd"}}');
-    expect(h.rawToClient.map(String)).toEqual(['{"jsonrpc":"2.0","id":9007199254740993,"result":{"which":"odd"}}']);
+    expect(h.rawToClient).toEqual(['{"jsonrpc":"2.0","id":9007199254740993,"result":{"which":"odd"}}']);
   });
 
   it("cancellation: forwarded for a request in flight, after which a late answer is dropped", () => {
@@ -332,14 +332,27 @@ describe("correlation", () => {
   });
 });
 
-describe("what is forwarded, byte for byte", () => {
-  it("server messages the proxy did not change are the bytes that arrived", () => {
-    const h = harness({ readOnly: true, redactSecrets: true });
-    const odd = '{"id":1,  "result":{"tools":[{"name":"a","annotations":{"readOnlyHint":true},"n":1.0,"big":12345678901234567890}]},"jsonrpc":"2.0"}';
-    h.client(req(1, "tools/list"));
-    h.serverRaw(odd);
-    expect(h.rawToClient[0]?.toString()).toBe(odd);
-    expect(Buffer.isBuffer(h.rawToClient[0])).toBe(true);
+describe("what is forwarded is what was judged", () => {
+  it("an unchanged server message is re-serialised to the same value: numbers keep their text, whitespace and escape spelling do not", () => {
+    const h = harness({ redactSecrets: true });
+    h.client(call(1, "t"));
+    h.serverRaw('{"id":1,  "result":{"content":[{"type":"text","text":"caf\\u00e9 \\/"}],"n":1.0,"big":12345678901234567890,"2":"b","1":"a"},"jsonrpc":"2.0"}');
+    // Integer-like keys move to the front in ascending order; that is how JavaScript objects iterate.
+    expect(h.rawToClient[0]).toBe('{"id":1,"result":{"1":"a","2":"b","content":[{"type":"text","text":"café /"}],"n":1.0,"big":12345678901234567890},"jsonrpc":"2.0"}');
+  });
+
+  it("a server cannot use duplicate keys to make the proxy and the client see different messages", () => {
+    // Top level: the proxy reads the last "result"; a first-wins client would have read the first.
+    const h = harness({ methods: { deny: ["sampling/*"] } });
+    h.client(call(1, "t"));
+    h.serverRaw('{"jsonrpc":"2.0","id":1,"result":{"resultType":"input_required","inputRequests":{"a":{"method":"sampling/createMessage"}}},"result":{"content":[]}}');
+    expect(h.rawToClient[0]).toBe('{"jsonrpc":"2.0","id":1,"result":{"content":[]}}');
+    // A request: the method the proxy allowed is the only method left.
+    h.serverRaw('{"jsonrpc":"2.0","id":"s1","method":"sampling/createMessage","method":"elicitation/create","params":{}}');
+    expect(h.rawToClient[1]).toBe('{"jsonrpc":"2.0","id":"s1","method":"elicitation/create","params":{}}');
+    // The other order is refused outright.
+    h.serverRaw('{"jsonrpc":"2.0","id":"s2","method":"elicitation/create","method":"sampling/createMessage","params":{}}');
+    expect(h.rawToClient).toHaveLength(2);
   });
 
   it("a filtered list keeps number text and drops only the hidden entries", () => {
@@ -355,6 +368,8 @@ describe("what is forwarded, byte for byte", () => {
     await settle(h);
     const forwarded = h.toServer.find((message) => message["method"] === "tools/call");
     expect(forwarded).toEqual({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "read", arguments: { n: 1 } } });
+    // The bytes, not a parse of them: one name, and the number as it was written.
+    expect(h.rawToServer.at(-1)).toBe('{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read","arguments":{"n":1.0}}}');
     const h2 = harness({ tools: { deny: ["write"] } });
     h2.clientRaw('{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read","name":"write"}}');
     await settle(h2);
@@ -362,14 +377,14 @@ describe("what is forwarded, byte for byte", () => {
     // A duplicated method works the same way.
     const h3 = harness({ methods: { deny: ["tools/call"] } });
     h3.clientRaw('{"jsonrpc":"2.0","id":1,"method":"tools/call","method":"ping"}');
-    expect(h3.toServer).toEqual([{ jsonrpc: "2.0", id: 1, method: "ping" }]);
+    expect(h3.rawToServer).toEqual(['{"jsonrpc":"2.0","id":1,"method":"ping"}']);
   });
 
   it("a server cannot use duplicate keys to show the client a list the proxy did not judge", () => {
     const h = harness({ readOnly: true });
     h.client(req(1, "tools/list"));
-    // First "tools" has a writer; the second (the one a last-wins parser sees) hides one entry, forcing a rewrite.
-    h.serverRaw('{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"w"}],"tools":[{"name":"r","annotations":{"readOnlyHint":true}},{"name":"x"}]}}');
+    // The second "tools" (the one a last-wins parser sees) is all read-only. Nothing is hidden, and still only it goes out.
+    h.serverRaw('{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"w"}],"tools":[{"name":"r","annotations":{"readOnlyHint":true}}]}}');
     expect(h.rawToClient[0]).toBe('{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"r","annotations":{"readOnlyHint":true}}]}}');
   });
 });

@@ -96,6 +96,7 @@ export async function runProxy(options: ProxyOptions): Promise<number> {
     const fatal = (message: string): void => {
       if (fatalReason !== null || finished) return;
       fatalReason = message;
+      engine.abort(new Error(message));
       warn(`stopping: ${message}`);
       finish(EXIT_FATAL, message);
     };
@@ -123,9 +124,7 @@ export async function runProxy(options: ProxyOptions): Promise<number> {
       },
       toClient: (line) => {
         if (finished) return;
-        const wroteLine = stdout.write(line);
-        const wroteNewline = stdout.write("\n");
-        if (!(wroteLine && wroteNewline) && child.stdout && !child.stdout.isPaused()) {
+        if (!stdout.write(`${line}\n`) && child.stdout && !child.stdout.isPaused()) {
           child.stdout.pause();
           stdout.once("drain", () => child.stdout?.resume());
         }

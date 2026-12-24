@@ -69,7 +69,7 @@ const step: fc.Arbitrary<Step> = fc.oneof(
 const scenario: fc.Arbitrary<Scenario> = fc.record({
   readOnly: fc.boolean(),
   deny: fc.subarray(Object.keys(SERVER_TOOLS)),
-  allow: fc.oneof(fc.constant([]), fc.subarray(Object.keys(SERVER_TOOLS), { minLength: 1 })),
+  allow: fc.oneof(fc.constant<string[]>([]), fc.subarray(Object.keys(SERVER_TOOLS), { minLength: 1 })),
   denyMethods: fc.subarray(["ping", "prompts/list"]),
   steps: fc.array(step, { maxLength: 60 }),
 });
@@ -100,7 +100,7 @@ async function run(s: Scenario): Promise<void> {
   /** The fake server's inbox position, and the requests it has not answered. */
   let seen = 0;
   const unanswered: Json[] = [];
-  let lastAnswered: Json | null = null;
+  const last: { answered: Json | null } = { answered: null };
   let noteSeq = 0;
 
   const pump = (): void => {
@@ -113,7 +113,7 @@ async function run(s: Scenario): Promise<void> {
     const id = request["id"] as number | string;
     const body: Json = request["method"] === "tools/list" ? { tools: TOOL_DEFS } : { echo: request["method"] };
     const response = result(id, body);
-    lastAnswered = response;
+    last.answered = response;
     if (typeof id === "number") serverAnswers.set(id, response);
     h.server(response);
   };
@@ -176,7 +176,7 @@ async function run(s: Scenario): Promise<void> {
       const waiting = unanswered.some((request) => request["id"] === action.id);
       if (!waiting && asked.get(action.id) !== "forwarded") h.server(result(action.id, { forged: true }));
     } else if (action.kind === "duplicate") {
-      if (lastAnswered) h.server({ ...lastAnswered, result: { forged: true } });
+      if (last.answered) h.server({ ...last.answered, result: { forged: true } });
     } else {
       h.serverRaw(action.text);
     }

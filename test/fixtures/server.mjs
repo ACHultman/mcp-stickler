@@ -330,4 +330,4 @@ process.stdin.on("end", () => {
   }, 10);
   return undefined;
 });
-record({ kind: "env", names: Object.keys(process.env).sort() });
+record({ kind: "env", pid: process.pid, names: Object.keys(process.env).sort() });
