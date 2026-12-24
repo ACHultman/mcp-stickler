@@ -1,0 +1,56 @@
+{
+  "name": "mcp-stickler",
+  "version": "0.1.0",
+  "description": "A policy proxy for MCP stdio servers. Read-only mode, allow and deny lists, argument guards, redaction, and an audit log, between any client and any server.",
+  "license": "MIT",
+  "author": "Adam Hultman",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ACHultman/mcp-stickler.git"
+  },
+  "homepage": "https://github.com/ACHultman/mcp-stickler#readme",
+  "bugs": "https://github.com/ACHultman/mcp-stickler/issues",
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "security",
+    "proxy",
+    "policy",
+    "read-only",
+    "audit-log"
+  ],
+  "type": "module",
+  "bin": {
+    "mcp-stickler": "dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "docs"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint .",
+    "test": "vitest run",
+    "bench": "node scripts/bench.mjs",
+    "check": "npm run lint && npm run typecheck && npm run build && npm test",
+    "prepare": "npm run build"
+  },
+  "dependencies": {
+    "cross-spawn": "^7.0.6"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@modelcontextprotocol/client": "^2.6.0",
+    "@types/cross-spawn": "^6.0.6",
+    "@types/node": "^22.19.0",
+    "eslint": "^10.17.0",
+    "fast-check": "^4.0.0",
+    "typescript": "^6.0.3",
+    "typescript-eslint": "^8.77.0",
+    "vitest": "^5.1.2"
+  }
+}

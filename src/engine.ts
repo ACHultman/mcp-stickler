@@ -1,0 +1,843 @@
+import { randomBytes } from "node:crypto";
+import { AuditFailure, sha256, type AuditRecord, type AuditSink, type Decision } from "./audit.js";
+import { decodeUtf8, isRawNumber, isRecord, mapStrings, own, parseFast, parseLossless, serialise, someString, type Json } from "./json.js";
+import type { EntryKind, EntryVerdict, Policy, Verdict } from "./policy.js";
+import { containsSecret, redactText } from "./secrets.js";
+import { NAME } from "./version.js";
+
+/**
+ * The proxy, without the processes. Bytes in from either side, decisions,
+ * bytes out to either side. Everything that can be tested without a child
+ * process lives here, and the property tests drive this class directly.
+ *
+ * Two rules shape the code.
+ *
+ * Client to server: what is forwarded is a re-serialisation of the value that
+ * was checked, never the client's bytes. See "Parser differentials" in
+ * docs/threat-model.md.
+ *
+ * Server to client: a message the proxy did not change is forwarded as the
+ * bytes that arrived. A message it filtered or redacted is re-serialised.
+ */
+
+export interface EngineOptions {
+  policy: Policy;
+  audit: AuditSink;
+  /** Include forwarded messages in the audit log. */
+  logPayloads?: boolean;
+  /** One complete line for the server, without the newline. */
+  toServer(line: string): void;
+  /** One complete line for the client, without the newline. */
+  toClient(line: Buffer | string): void;
+  /** The proxy can no longer do its job (the audit log failed). Nothing more will be forwarded. */
+  onFatal(error: Error): void;
+  /** How long the proxy waits for its own `tools/list`. */
+  listTimeoutMs?: number;
+}
+
+/** JSON-RPC error codes the proxy answers with. Table in docs/policy.md. */
+export const CODE = {
+  parse: -32700,
+  invalidRequest: -32600,
+  methodRefused: -32601,
+  paramsRefused: -32602,
+  responseWithheld: -32603,
+} as const;
+
+interface PendingClient {
+  id: unknown;
+  method: string;
+  target: string | null;
+  startedAt: number;
+  progressToken: string | null;
+}
+
+interface CatalogueEntry {
+  verdict: Verdict;
+}
+
+const LIST_FIELDS: Record<string, { field: string; kind: EntryKind }> = {
+  "tools/list": { field: "tools", kind: "tool" },
+  "resources/list": { field: "resources", kind: "resource" },
+  "resources/templates/list": { field: "resourceTemplates", kind: "resourceTemplate" },
+  "prompts/list": { field: "prompts", kind: "prompt" },
+};
+
+const META_KEYS = ["io.modelcontextprotocol/protocolVersion", "io.modelcontextprotocol/clientInfo", "io.modelcontextprotocol/clientCapabilities"];
+const MAX_LIST_PAGES = 100;
+const MAX_NAMES_LOGGED = 500;
+const MAX_HASHES_REMEMBERED = 20_000;
+
+function rawText(value: unknown): string {
+  return (value as { rawJSON: string }).rawJSON;
+}
+
+/**
+ * A map key for a JSON-RPC id. `1` and `"1"` are different ids. `1` and `1.0`
+ * are the same. Integers too large for a double are compared by their digits.
+ */
+export function idKey(id: unknown): string | null {
+  if (typeof id === "string") return `s:${id}`;
+  if (typeof id === "number") return Number.isFinite(id) ? `n:${String(id)}` : null;
+  if (isRawNumber(id)) {
+    const text = rawText(id);
+    const number = Number(text);
+    return Number.isSafeInteger(number) ? `n:${String(number)}` : `n:${text}`;
+  }
+  return null;
+}
+
+export class Engine {
+  private readonly policy: Policy;
+  private readonly audit: AuditSink;
+  private readonly options: EngineOptions;
+  private readonly pendingClient = new Map<string, PendingClient>();
+  private readonly pendingServer = new Map<string, { method: string }>();
+  private readonly progressTokens = new Map<string, string>();
+  private readonly internal = new Map<string, (message: Json | null) => void>();
+  private readonly internalPrefix = `${NAME}:${randomBytes(8).toString("hex")}:`;
+  private internalSeq = 0;
+  private readonly catalogue = new Map<string, CatalogueEntry>();
+  private catalogueFresh = false;
+  private catalogueGeneration = 0;
+  private catalogueLoad: Promise<boolean> | null = null;
+  private readonly hashes = new Map<string, string>();
+  private readonly queue: Buffer[] = [];
+  private draining = false;
+  private idleWaiters: (() => void)[] = [];
+  private dead = false;
+  readonly counts: Record<Decision, number> = { allowed: 0, hidden: 0, refused: 0, redacted: 0, dropped: 0 };
+
+  constructor(options: EngineOptions) {
+    this.options = options;
+    this.policy = options.policy;
+    this.audit = options.audit;
+  }
+
+  // --- output ---------------------------------------------------------------
+
+  private log(record: AuditRecord): void {
+    if (this.dead) return;
+    const decision = record["decision"];
+    if (typeof decision === "string" && decision in this.counts) this.counts[decision as Decision] += 1;
+    this.audit.write(record);
+  }
+
+  private fatal(error: Error): void {
+    if (this.dead) return;
+    this.dead = true;
+    // No audit record is possible. Tell the client why its requests will not be answered.
+    for (const pending of this.pendingClient.values()) {
+      this.options.toClient(this.errorLine(pending.id, CODE.responseWithheld, `${NAME} stopped: ${error.message}`, "fatal"));
+    }
+    this.pendingClient.clear();
+    for (const resolve of this.internal.values()) resolve(null);
+    this.internal.clear();
+    this.options.onFatal(error);
+  }
+
+  private guard(run: () => void, onError: (error: Error) => void): void {
+    try {
+      run();
+    } catch (error) {
+      if (error instanceof AuditFailure) this.fatal(error);
+      else {
+        try {
+          onError(error instanceof Error ? error : new Error(String(error)));
+        } catch (second) {
+          this.fatal(second instanceof Error ? second : new Error(String(second)));
+        }
+      }
+    }
+  }
+
+  private errorLine(id: unknown, code: number, message: string, rule: string): string {
+    return serialise({ jsonrpc: "2.0", id: id ?? null, error: { code, message, data: { [NAME]: { decision: "refused", rule } } } });
+  }
+
+  private payload(message: unknown): { payload?: unknown } {
+    return this.options.logPayloads ? { payload: message } : {};
+  }
+
+  /** Answer a client request ourselves. The server never sees it. */
+  private refuse(bytes: Buffer, message: Json | null, id: unknown, code: number, verdict: Verdict, extra: Json = {}): void {
+    const method = message ? own(message, "method") : undefined;
+    this.log({
+      type: "message",
+      dir: "c2s",
+      kind: "request",
+      ...(id === null || id === undefined ? {} : { id: logId(id) }),
+      ...(typeof method === "string" ? { method } : {}),
+      ...extra,
+      decision: "refused",
+      rule: verdict.rule,
+      why: verdict.why,
+      bytes: bytes.length,
+      sha256: sha256(bytes),
+      ...(message ? this.payload(message) : {}),
+    });
+    this.options.toClient(this.errorLine(id, code, `Refused by ${NAME} policy: ${verdict.why}.`, verdict.rule));
+  }
+
+  private drop(dir: "c2s" | "s2c", kind: string, bytes: Buffer, rule: string, why: string, extra: Json = {}): void {
+    this.log({ type: "message", dir, kind, ...extra, decision: "dropped", rule, why, bytes: bytes.length, sha256: sha256(bytes) });
+  }
+
+  // --- client to server -----------------------------------------------------
+
+  /** One line from the client. Lines are handled strictly in arrival order. */
+  clientLine(bytes: Buffer): void {
+    if (this.dead) return;
+    this.queue.push(bytes);
+    if (!this.draining) void this.drain();
+  }
+
+  /** Resolves when every client line received so far has been handled. */
+  idle(): Promise<void> {
+    if (!this.draining && this.queue.length === 0) return Promise.resolve();
+    return new Promise((resolve) => this.idleWaiters.push(resolve));
+  }
+
+  /** Client lines accepted but not yet handled. The caller uses it for backpressure. */
+  get backlog(): number {
+    return this.queue.length;
+  }
+
+  private async drain(): Promise<void> {
+    this.draining = true;
+    for (;;) {
+      const bytes = this.queue.shift();
+      if (bytes === undefined) break;
+      if (this.dead) continue;
+      const held: { promise?: Promise<void> | void } = {};
+      this.guard(
+        () => {
+          held.promise = this.handleClient(bytes);
+        },
+        (error) => this.clientFailure(bytes, error),
+      );
+      // Only a tool call that needs the proxy's own tools/list waits. Later lines queue behind it.
+      if (held.promise !== undefined) {
+        try {
+          await held.promise;
+        } catch (error) {
+          this.guard(
+            () => this.clientFailure(bytes, error instanceof Error ? error : new Error(String(error))),
+            (second) => this.fatal(second),
+          );
+        }
+      }
+    }
+    this.draining = false;
+    const waiters = this.idleWaiters;
+    this.idleWaiters = [];
+    for (const resolve of waiters) resolve();
+  }
+
+  /** An exception while handling a client line. The line is not forwarded. */
+  private clientFailure(bytes: Buffer, error: Error): void {
+    let id: unknown = null;
+    let isRequest = false;
+    try {
+      const message = parseLossless(decodeUtf8(bytes) ?? "null");
+      if (isRecord(message) && typeof own(message, "method") === "string" && idKey(own(message, "id")) !== null) {
+        id = own(message, "id");
+        isRequest = true;
+        const key = idKey(id);
+        // If it was registered but the forward threw, it never reached the server.
+        if (key !== null) this.forget(key);
+      }
+    } catch {
+      // Not parseable: nothing to answer.
+    }
+    const verdict = { ok: false, rule: "internal-error", why: `an internal error (${error.message}); the message was not forwarded` };
+    if (isRequest) this.refuse(bytes, null, id, CODE.responseWithheld, verdict);
+    else this.drop("c2s", "invalid", bytes, verdict.rule, verdict.why);
+  }
+
+  private handleClient(bytes: Buffer): Promise<void> | void {
+    const text = decodeUtf8(bytes);
+    if (text === null) return this.refuse(bytes, null, null, CODE.parse, { ok: false, rule: "framing.utf8", why: "the line is not valid UTF-8" });
+    let message: unknown;
+    try {
+      message = parseLossless(text);
+    } catch {
+      return this.refuse(bytes, null, null, CODE.parse, { ok: false, rule: "framing.json", why: "the line is not valid JSON" });
+    }
+    if (Array.isArray(message)) {
+      return this.refuse(bytes, null, null, CODE.invalidRequest, { ok: false, rule: "framing.batch", why: "JSON-RPC batches are not supported" });
+    }
+    if (!isRecord(message) || own(message, "jsonrpc") !== "2.0") {
+      return this.refuse(bytes, null, null, CODE.invalidRequest, { ok: false, rule: "framing.jsonrpc", why: "the line is not a JSON-RPC 2.0 message" });
+    }
+    const method = own(message, "method");
+    const hasId = Object.hasOwn(message, "id");
+    const id = own(message, "id");
+    const tooBig = this.policy.requestBytes !== null && bytes.length > this.policy.requestBytes;
+
+    if (typeof method === "string") {
+      if (!hasId) return this.clientNotification(bytes, message, method, tooBig);
+      if (idKey(id) === null) {
+        return this.refuse(bytes, message, null, CODE.invalidRequest, { ok: false, rule: "framing.id", why: "a request id must be a string or a number" });
+      }
+      if (tooBig) {
+        return this.refuse(bytes, null, id, CODE.invalidRequest, {
+          ok: false,
+          rule: "limits.requestBytes",
+          why: `the request is ${String(bytes.length)} bytes, over the limit of ${String(this.policy.requestBytes)}`,
+        }, { method });
+      }
+      return this.clientRequest(bytes, message, method, id);
+    }
+    if (hasId && (Object.hasOwn(message, "result") || Object.hasOwn(message, "error"))) return this.clientResponse(bytes, message, id, tooBig);
+    return this.refuse(bytes, null, idKey(id) === null ? null : id, CODE.invalidRequest, {
+      ok: false,
+      rule: "framing.jsonrpc",
+      why: "the line is not a request, a notification or a response",
+    });
+  }
+
+  private clientRequest(bytes: Buffer, message: Json, method: string, id: unknown): Promise<void> | void {
+    const key = idKey(id) as string;
+    if (this.pendingClient.has(key) || this.internal.has(key)) {
+      return this.refuse(bytes, message, id, CODE.invalidRequest, { ok: false, rule: "framing.duplicateId", why: "a request with this id is still in flight" });
+    }
+    const methodVerdict = this.policy.method(method, "c2s", "request");
+    if (!methodVerdict.ok) return this.refuse(bytes, message, id, CODE.methodRefused, methodVerdict);
+
+    const rawParams = own(message, "params");
+    const params = isRecord(rawParams) ? rawParams : null;
+    const str = (key2: string): string | null => {
+      const value = params ? own(params, key2) : undefined;
+      return typeof value === "string" ? value : null;
+    };
+    const malformed = (what: string): void =>
+      this.refuse(bytes, message, id, CODE.paramsRefused, { ok: false, rule: "malformed", why: `${method} needs ${what}, and I will not forward a call I cannot check` });
+
+    let target: string | null = null;
+    const extra: Json = {};
+    switch (method) {
+      case "tools/call": {
+        target = str("name");
+        const args = params ? own(params, "arguments") : undefined;
+        if (args !== undefined) {
+          const argText = serialise(args);
+          extra["argBytes"] = Buffer.byteLength(argText);
+          extra["argSha256"] = sha256(argText);
+        }
+        if (!this.policy.toolRulesActive && this.policy.argumentRules.length === 0) break;
+        if (target === null) return malformed("a string name");
+        const name = target;
+        const finish = (callable: Verdict): void => {
+          if (!callable.ok) return this.refuse(bytes, message, id, CODE.paramsRefused, callable, { target: name, ...extra });
+          const guarded = this.policy.arguments(name, args);
+          if (!guarded.ok) return this.refuse(bytes, message, id, CODE.paramsRefused, guarded, { target: name, ...extra });
+          this.forward(bytes, message, method, id, key, name, extra);
+        };
+        if (!this.policy.toolRulesActive) return finish({ ok: true, rule: "", why: "" });
+        const known = this.catalogue.get(name);
+        if (known) return finish(known.verdict);
+        if (this.catalogueFresh) return finish(UNLISTED);
+        // The client has not listed tools, or the list changed. Ask the server ourselves, then decide.
+        return this.loadCatalogue(params).then((loaded) => {
+          this.guard(
+            () => finish(loaded ? (this.catalogue.get(name)?.verdict ?? UNLISTED) : UNVERIFIABLE),
+            (error) => this.clientFailure(bytes, error),
+          );
+        });
+      }
+      case "resources/read":
+      case "resources/subscribe":
+      case "resources/unsubscribe": {
+        target = str("uri");
+        if (!this.policy.resourceRulesActive) break;
+        if (target === null) return malformed("a string uri");
+        const verdict = this.policy.resource(target);
+        if (!verdict.ok) return this.refuse(bytes, message, id, CODE.paramsRefused, verdict, { target });
+        break;
+      }
+      case "prompts/get": {
+        target = str("name");
+        if (!this.policy.promptRulesActive) break;
+        if (target === null) return malformed("a string name");
+        const verdict = this.policy.prompt(target);
+        if (!verdict.ok) return this.refuse(bytes, message, id, CODE.paramsRefused, verdict, { target });
+        break;
+      }
+      case "completion/complete": {
+        const ref = params ? own(params, "ref") : undefined;
+        if (isRecord(ref)) {
+          const name = own(ref, "name");
+          const uri = own(ref, "uri");
+          const verdict = typeof name === "string" ? this.policy.prompt(name) : typeof uri === "string" ? this.policy.resource(uri) : null;
+          if (verdict && !verdict.ok) return this.refuse(bytes, message, id, CODE.paramsRefused, verdict);
+        }
+        break;
+      }
+      case "subscriptions/listen": {
+        if (!this.policy.resourceRulesActive) break;
+        const filter = params ? own(params, "notifications") : undefined;
+        const uris = isRecord(filter) ? own(filter, "resourceSubscriptions") : undefined;
+        if (uris === undefined) break;
+        if (!Array.isArray(uris)) return malformed("resourceSubscriptions to be an array");
+        for (const uri of uris) {
+          if (typeof uri !== "string") return malformed("resourceSubscriptions to be strings");
+          const verdict = this.policy.resource(uri);
+          if (!verdict.ok) return this.refuse(bytes, message, id, CODE.paramsRefused, verdict, { target: uri });
+        }
+        break;
+      }
+      default:
+        break;
+    }
+    this.forward(bytes, message, method, id, key, target, extra);
+  }
+
+  private forward(bytes: Buffer, message: Json, method: string, id: unknown, key: string, target: string | null, extra: Json): void {
+    const params = own(message, "params");
+    const meta = isRecord(params) ? own(params, "_meta") : undefined;
+    const token = isRecord(meta) ? own(meta, "progressToken") : undefined;
+    const progressToken = typeof token === "string" || typeof token === "number" ? String(token) : isRawNumber(token) ? rawText(token) : null;
+    this.log({
+      type: "message",
+      dir: "c2s",
+      kind: "request",
+      id: logId(id),
+      method,
+      ...(target === null ? {} : { target }),
+      ...extra,
+      decision: "allowed",
+      bytes: bytes.length,
+      sha256: sha256(bytes),
+      ...this.payload(message),
+    });
+    this.pendingClient.set(key, { id, method, target, startedAt: Date.now(), progressToken });
+    if (progressToken !== null) this.progressTokens.set(progressToken, key);
+    this.options.toServer(serialise(message));
+  }
+
+  private forget(key: string): PendingClient | undefined {
+    const pending = this.pendingClient.get(key);
+    if (!pending) return undefined;
+    this.pendingClient.delete(key);
+    if (pending.progressToken !== null && this.progressTokens.get(pending.progressToken) === key) this.progressTokens.delete(pending.progressToken);
+    return pending;
+  }
+
+  private clientNotification(bytes: Buffer, message: Json, method: string, tooBig: boolean): void {
+    if (tooBig) return this.drop("c2s", "notification", bytes, "limits.requestBytes", "the notification is over the request size limit", { method });
+    const verdict = this.policy.method(method, "c2s", "notification");
+    if (!verdict.ok) return this.drop("c2s", "notification", bytes, verdict.rule, verdict.why, { method });
+    const extra: Json = {};
+    if (method === "notifications/cancelled") {
+      const params = own(message, "params");
+      const key = isRecord(params) ? idKey(own(params, "requestId")) : null;
+      // Only a request the server actually has can be cancelled. Anything else would tell it about a request I refused.
+      if (key === null || !this.pendingClient.has(key)) {
+        return this.drop("c2s", "notification", bytes, "cancel.unknown", "the cancellation names no request that is in flight", { method });
+      }
+      const pending = this.forget(key);
+      extra["cancels"] = logId(pending?.id);
+    }
+    this.log({ type: "message", dir: "c2s", kind: "notification", method, ...extra, decision: "allowed", bytes: bytes.length, sha256: sha256(bytes), ...this.payload(message) });
+    this.options.toServer(serialise(message));
+  }
+
+  /** A response from the client. Only legal as the answer to a request the server sent (2025 revisions). */
+  private clientResponse(bytes: Buffer, message: Json, id: unknown, tooBig: boolean): void {
+    const key = idKey(id);
+    const pending = key === null ? undefined : this.pendingServer.get(key);
+    if (key === null || !pending) return this.drop("c2s", "response", bytes, "response.unsolicited", "the server did not ask for this");
+    this.pendingServer.delete(key);
+    if (tooBig) {
+      this.log({ type: "message", dir: "c2s", kind: "response", id: logId(id), method: pending.method, decision: "refused", rule: "limits.requestBytes", bytes: bytes.length, sha256: sha256(bytes) });
+      this.options.toServer(this.errorLine(id, CODE.responseWithheld, `The client's answer was over the size limit and ${NAME} withheld it.`, "limits.requestBytes"));
+      return;
+    }
+    this.log({ type: "message", dir: "c2s", kind: "response", id: logId(id), method: pending.method, decision: "allowed", bytes: bytes.length, sha256: sha256(bytes), ...this.payload(message) });
+    this.options.toServer(serialise(message));
+  }
+
+  // --- the proxy's own tools/list ---------------------------------------------
+
+  /**
+   * List the server's tools, every page, so a call can be checked against what
+   * the server declares. Returns false if the server did not answer usefully.
+   */
+  private loadCatalogue(triggerParams: Json | null): Promise<boolean> {
+    this.catalogueLoad ??= this.runCatalogueLoad(triggerParams).finally(() => {
+      this.catalogueLoad = null;
+    });
+    return this.catalogueLoad;
+  }
+
+  private async runCatalogueLoad(triggerParams: Json | null): Promise<boolean> {
+    const generation = this.catalogueGeneration;
+    // In the 2026-07-28 revision every request carries its protocol version and
+    // capabilities. Borrow them from the call that made us look.
+    const meta: Json = {};
+    const triggerMeta = triggerParams ? own(triggerParams, "_meta") : undefined;
+    if (isRecord(triggerMeta)) {
+      for (const key of META_KEYS) if (Object.hasOwn(triggerMeta, key)) meta[key] = triggerMeta[key];
+    }
+    let cursor: unknown = undefined;
+    for (let page = 0; page < MAX_LIST_PAGES; page++) {
+      const params: Json = {};
+      if (Object.keys(meta).length > 0) params["_meta"] = meta;
+      if (cursor !== undefined) params["cursor"] = cursor;
+      const response = await this.internalRequest("tools/list", params);
+      if (this.dead || response === null) return false;
+      const result = own(response, "result");
+      if (!isRecord(result) || !Array.isArray(own(result, "tools"))) return false;
+      const outcome = { failed: false };
+      this.guard(
+        () => void this.judgeList(result, { field: "tools", kind: "tool" }),
+        () => {
+          outcome.failed = true;
+        },
+      );
+      if (outcome.failed || this.dead) return false;
+      cursor = own(result, "nextCursor");
+      if (typeof cursor !== "string") {
+        if (generation === this.catalogueGeneration) this.catalogueFresh = true;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private internalRequest(method: string, params: Json): Promise<Json | null> {
+    const id = `${this.internalPrefix}${String(this.internalSeq++)}`;
+    const key = idKey(id) as string;
+    return new Promise<Json | null>((resolve) => {
+      const timer = setTimeout(() => {
+        this.internal.delete(key);
+        resolve(null);
+      }, this.options.listTimeoutMs ?? 10_000);
+      timer.unref();
+      this.internal.set(key, (message) => {
+        clearTimeout(timer);
+        this.internal.delete(key);
+        resolve(message);
+      });
+      const line = serialise({ jsonrpc: "2.0", id, method, params });
+      this.guard(
+        () => {
+          this.log({ type: "message", dir: "c2s", kind: "request", origin: "proxy", id, method, decision: "allowed", bytes: Buffer.byteLength(line), sha256: sha256(line) });
+          this.options.toServer(line);
+        },
+        () => {
+          clearTimeout(timer);
+          this.internal.delete(key);
+          resolve(null);
+        },
+      );
+    });
+  }
+
+  // --- server to client -----------------------------------------------------
+
+  /** One line from the server. Handled synchronously, in arrival order. */
+  serverLine(bytes: Buffer): void {
+    if (this.dead) return;
+    const state: { answering: PendingClient | null } = { answering: null };
+    this.guard(
+      () => {
+        this.handleServer(bytes, (pending) => {
+          state.answering = pending;
+        });
+      },
+      (error) => {
+        const why = `an internal error (${error.message}); the message was not forwarded`;
+        const pending = state.answering;
+        if (pending) {
+          this.log({ type: "message", dir: "s2c", kind: "response", id: logId(pending.id), method: pending.method, decision: "refused", rule: "internal-error", why, bytes: bytes.length, sha256: sha256(bytes) });
+          this.options.toClient(this.errorLine(pending.id, CODE.responseWithheld, `Withheld by ${NAME}: ${why}.`, "internal-error"));
+        } else {
+          this.drop("s2c", "invalid", bytes, "internal-error", why);
+        }
+      },
+    );
+  }
+
+  private handleServer(bytes: Buffer, answering: (pending: PendingClient) => void): void {
+    const text = decodeUtf8(bytes);
+    if (text === null) return this.drop("s2c", "invalid", bytes, "framing.utf8", "the line is not valid UTF-8");
+    let message: unknown;
+    try {
+      message = parseFast(text);
+    } catch {
+      return this.drop("s2c", "invalid", bytes, "framing.json", "the line is not JSON (a server must write only MCP messages to stdout)");
+    }
+    if (!isRecord(message) || own(message, "jsonrpc") !== "2.0") return this.drop("s2c", "invalid", bytes, "framing.jsonrpc", "the line is not a JSON-RPC 2.0 message");
+
+    const method = own(message, "method");
+    const hasId = Object.hasOwn(message, "id");
+    let id = own(message, "id");
+    if (typeof id === "number" && !Number.isSafeInteger(id)) {
+      // Too big or fractional: read it again with its digits intact.
+      const exact = parseLossless(text);
+      if (isRecord(exact)) id = own(exact, "id");
+    }
+    const tooBig = this.policy.responseBytes !== null && bytes.length > this.policy.responseBytes;
+
+    if (typeof method === "string") {
+      if (hasId) return this.serverRequest(bytes, text, message, method, id, tooBig);
+      return this.serverNotification(bytes, text, message, method, tooBig);
+    }
+    if (hasId && (Object.hasOwn(message, "result") || Object.hasOwn(message, "error"))) return this.serverResponse(bytes, text, message, id, tooBig, answering);
+    this.drop("s2c", "invalid", bytes, "framing.jsonrpc", "the line is not a request, a notification or a response");
+  }
+
+  /** Redact if asked to. Returns the line to send: the original bytes when nothing changed. */
+  private finish(bytes: Buffer, text: string, message: Json, alreadyLossless: boolean, changed: boolean): { line: Buffer | string; message: Json; redactions: Json | null } {
+    let current = message;
+    let redactions: Json | null = null;
+    if (this.policy.redactSecrets) {
+      const parts = ["result", "error", "params"].map((part) => own(current, part));
+      if (parts.some((part) => someString(part, containsSecret))) {
+        if (!alreadyLossless) {
+          const again = parseLossless(text);
+          if (!isRecord(again)) throw new Error("message changed shape between parses");
+          current = again;
+        }
+        const hits = new Map<string, number>();
+        for (const part of ["result", "error", "params"]) {
+          if (Object.hasOwn(current, part)) {
+            const mapped = mapStrings(current[part], (value) => redactText(value, hits));
+            if (mapped.changed > 0) current[part] = mapped.value;
+          }
+        }
+        if (hits.size > 0) {
+          redactions = Object.fromEntries(hits);
+          changed = true;
+        }
+      }
+    }
+    return { line: changed ? serialise(current) : bytes, message: current, redactions };
+  }
+
+  private serverRequest(bytes: Buffer, text: string, message: Json, method: string, id: unknown, tooBig: boolean): void {
+    const key = idKey(id);
+    const answer = (verdict: Verdict): void => {
+      this.log({ type: "message", dir: "s2c", kind: "request", ...(key === null ? {} : { id: logId(id) }), method, decision: "refused", rule: verdict.rule, why: verdict.why, bytes: bytes.length, sha256: sha256(bytes) });
+      if (key !== null) this.options.toServer(this.errorLine(id, CODE.methodRefused, `Refused by ${NAME} policy: ${verdict.why}.`, verdict.rule));
+    };
+    if (key === null) return answer({ ok: false, rule: "framing.id", why: "a request id must be a string or a number" });
+    if (tooBig) return answer({ ok: false, rule: "limits.responseBytes", why: "the request is over the size limit" });
+    const verdict = this.policy.method(method, "s2c", "request");
+    if (!verdict.ok) return answer(verdict);
+    const done = this.finish(bytes, text, message, false, false);
+    this.log({
+      type: "message",
+      dir: "s2c",
+      kind: "request",
+      id: logId(id),
+      method,
+      decision: done.redactions ? "redacted" : "allowed",
+      ...(done.redactions ? { redactions: done.redactions } : {}),
+      bytes: bytes.length,
+      sha256: sha256(bytes),
+      ...this.payload(done.message),
+    });
+    this.pendingServer.set(key, { method });
+    this.options.toClient(done.line);
+  }
+
+  private serverNotification(bytes: Buffer, text: string, message: Json, method: string, tooBig: boolean): void {
+    if (tooBig) return this.drop("s2c", "notification", bytes, "limits.responseBytes", "the notification is over the response size limit", { method });
+    const verdict = this.policy.method(method, "s2c", "notification");
+    if (!verdict.ok) return this.drop("s2c", "notification", bytes, verdict.rule, verdict.why, { method });
+    const params = own(message, "params");
+
+    if (method === "notifications/tools/list_changed") {
+      this.catalogue.clear();
+      this.catalogueFresh = false;
+      this.catalogueGeneration += 1;
+    } else if (method === "notifications/progress") {
+      const token = isRecord(params) ? own(params, "progressToken") : undefined;
+      if ((typeof token !== "string" && typeof token !== "number") || !this.progressTokens.has(String(token))) {
+        return this.drop("s2c", "notification", bytes, "progress.unknown", "the progress token belongs to no request that is in flight", { method });
+      }
+    } else if (method === "notifications/cancelled") {
+      let requestId = isRecord(params) ? own(params, "requestId") : undefined;
+      if (typeof requestId === "number" && !Number.isSafeInteger(requestId)) {
+        const exact = parseLossless(text);
+        const exactParams = isRecord(exact) ? own(exact, "params") : undefined;
+        if (isRecord(exactParams)) requestId = own(exactParams, "requestId");
+      }
+      const key = idKey(requestId);
+      // A server may cancel a request it sent, or end a subscription stream. Nothing else.
+      if (key !== null && this.pendingServer.has(key)) this.pendingServer.delete(key);
+      else if (key !== null && this.pendingClient.get(key)?.method === "subscriptions/listen") this.forget(key);
+      else return this.drop("s2c", "notification", bytes, "cancel.unknown", "the cancellation names nothing the server may cancel", { method });
+    }
+
+    const done = this.finish(bytes, text, message, false, false);
+    this.log({
+      type: "message",
+      dir: "s2c",
+      kind: "notification",
+      method,
+      decision: done.redactions ? "redacted" : "allowed",
+      ...(done.redactions ? { redactions: done.redactions } : {}),
+      bytes: bytes.length,
+      sha256: sha256(bytes),
+      ...this.payload(done.message),
+    });
+    this.options.toClient(done.line);
+  }
+
+  private serverResponse(bytes: Buffer, text: string, fast: Json, id: unknown, tooBig: boolean, answering: (pending: PendingClient) => void): void {
+    const key = idKey(id);
+    if (key !== null) {
+      const resolve = this.internal.get(key);
+      if (resolve) {
+        this.log({ type: "message", dir: "s2c", kind: "response", origin: "proxy", id: logId(id), method: "tools/list", decision: "allowed", bytes: bytes.length, sha256: sha256(bytes) });
+        // Lossless, so definition hashes match the ones computed for a client's own listing.
+        const exact = tooBig ? null : parseLossless(text);
+        return resolve(isRecord(exact) ? exact : null);
+      }
+    }
+    const pending = key === null ? undefined : this.forget(key);
+    if (key === null || !pending) return this.drop("s2c", "response", bytes, "response.unsolicited", "no request with this id is in flight");
+    answering(pending);
+
+    const base: Json = { type: "message", dir: "s2c", kind: "response", id: logId(pending.id), method: pending.method, ...(pending.target === null ? {} : { target: pending.target }), ms: Date.now() - pending.startedAt };
+    const withhold = (verdict: Verdict): void => {
+      this.log({ ...base, type: "message", decision: "refused", rule: verdict.rule, why: verdict.why, bytes: bytes.length, sha256: sha256(bytes) });
+      this.options.toClient(this.errorLine(pending.id, CODE.responseWithheld, `Withheld by ${NAME} policy: ${verdict.why}.`, verdict.rule));
+    };
+    if (tooBig) {
+      return withhold({ ok: false, rule: "limits.responseBytes", why: `the response is ${String(bytes.length)} bytes, over the limit of ${String(this.policy.responseBytes)}` });
+    }
+
+    const list = LIST_FIELDS[pending.method];
+    const isHandshake = pending.method === "initialize" || pending.method === "server/discover";
+    const lossless = list !== undefined || isHandshake;
+    let message = fast;
+    if (lossless) {
+      const exact = parseLossless(text);
+      if (!isRecord(exact)) throw new Error("message changed shape between parses");
+      message = exact;
+    }
+    const result = own(message, "result");
+    const error = own(message, "error");
+    const extra: Json = {};
+    let changed = false;
+    let hiddenCount = 0;
+
+    if (isRecord(error)) {
+      const code = own(error, "code");
+      if (typeof code === "number") extra["error"] = code;
+    } else if (isRecord(result)) {
+      const requests = own(result, "inputRequests");
+      if (own(result, "resultType") === "input_required" || requests !== undefined) {
+        // 2026-07-28: the server asks the client for something by returning early.
+        const asked: string[] = [];
+        if (requests !== undefined && !isRecord(requests)) return withhold({ ok: false, rule: "malformed", why: "the server returned inputRequests that is not an object" });
+        for (const request of Object.values(requests ?? {})) {
+          const method = isRecord(request) ? own(request, "method") : undefined;
+          if (typeof method !== "string") return withhold({ ok: false, rule: "malformed", why: "the server returned an input request with no method" });
+          const verdict = this.policy.inputRequest(method);
+          if (!verdict.ok) return withhold(verdict);
+          asked.push(method);
+        }
+        extra["inputRequests"] = asked.slice(0, 20);
+      }
+      if (list) {
+        const judged = this.judgeList(result, list);
+        if (judged) {
+          hiddenCount = judged.hidden.length;
+          changed = hiddenCount > 0;
+          extra["shown"] = judged.shown.slice(0, MAX_NAMES_LOGGED);
+          if (hiddenCount > 0) extra["hidden"] = judged.hidden.slice(0, MAX_NAMES_LOGGED);
+        }
+      } else if (isHandshake) {
+        const instructions = own(result, "instructions");
+        if (typeof instructions === "string") {
+          const verdict = this.policy.instructions(instructions);
+          const hash = sha256(instructions);
+          this.noteHash("instructions", "", hash);
+          extra["instructions"] = { sha256: hash, bytes: Buffer.byteLength(instructions), ...(verdict.ok ? {} : { stripped: verdict.rule }) };
+          if (!verdict.ok) {
+            delete result["instructions"];
+            changed = true;
+            hiddenCount = 1;
+          }
+        }
+        const version = own(result, "protocolVersion");
+        if (typeof version === "string") extra["protocolVersion"] = version.slice(0, 32);
+      } else if (pending.method === "tools/call" && own(result, "isError") === true) {
+        extra["isError"] = true;
+      }
+    }
+
+    const done = this.finish(bytes, text, message, lossless, changed);
+    const decision: Decision = hiddenCount > 0 ? "hidden" : done.redactions ? "redacted" : "allowed";
+    this.log({
+      ...base,
+      type: "message",
+      ...extra,
+      decision,
+      ...(done.redactions ? { redactions: done.redactions } : {}),
+      bytes: bytes.length,
+      sha256: sha256(bytes),
+      ...this.payload(done.message),
+    });
+    this.options.toClient(done.line);
+  }
+
+  /**
+   * Judge every entry of a list result and remove the ones policy hides, in
+   * place. For tools, also record the verdicts: they decide later calls.
+   */
+  private judgeList(result: Json, list: { field: string; kind: EntryKind }): { shown: Json[]; hidden: Json[] } | null {
+    const entries = own(result, list.field);
+    if (!Array.isArray(entries)) return null;
+    const verdicts: EntryVerdict[] = entries.map((entry) => this.policy.entry(list.kind, entry));
+    // A name listed twice in one result is judged by its strictest entry.
+    const refusedNames = new Map<string, EntryVerdict>();
+    for (const verdict of verdicts) if (!verdict.ok && verdict.name !== "" && !refusedNames.has(verdict.name)) refusedNames.set(verdict.name, verdict);
+    const kept: unknown[] = [];
+    const shown: Json[] = [];
+    const hidden: Json[] = [];
+    verdicts.forEach((own_, index) => {
+      const verdict = own_.ok ? (refusedNames.get(own_.name) ?? own_) : own_;
+      if (verdict.ok) {
+        kept.push(entries[index]);
+        shown.push({ name: own_.name, sha256: own_.hash });
+      } else {
+        hidden.push({ name: own_.name, rule: verdict.rule });
+      }
+      if (own_.name !== "") {
+        this.noteHash(list.kind, own_.name, own_.hash);
+        if (list.kind === "tool") this.catalogue.set(own_.name, { verdict: verdict.ok ? verdict : { ok: false, rule: verdict.rule, why: verdict.why } });
+      }
+    });
+    if (hidden.length > 0) result[list.field] = kept;
+    return { shown, hidden };
+  }
+
+  /** Remember a definition's hash. If it differs from last time, say so in the log. */
+  private noteHash(kind: string, name: string, hash: string): void {
+    const key = `${kind}\u0000${name}`;
+    const before = this.hashes.get(key);
+    if (before === undefined) {
+      if (this.hashes.size < MAX_HASHES_REMEMBERED) this.hashes.set(key, hash);
+      return;
+    }
+    if (before === hash) return;
+    this.hashes.set(key, hash);
+    this.log({ type: "event", event: "definition-changed", kind, ...(name === "" ? {} : { name }), before, after: hash });
+  }
+}
+
+const UNLISTED: Verdict = { ok: false, rule: "tools.unlisted", why: "the server lists no tool with exactly this name" };
+const UNVERIFIABLE: Verdict = { ok: false, rule: "tools.unverifiable", why: "I could not list the server's tools to check this call" };
+
+function logId(id: unknown): unknown {
+  if (typeof id === "string" || typeof id === "number") return id;
+  if (isRawNumber(id)) return rawText(id);
+  return null;
+}
