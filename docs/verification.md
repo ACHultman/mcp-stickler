@@ -147,7 +147,7 @@ Not measured: Windows, Linux, memory, or many clients at once (there is only eve
 
 ## An outside read
 
-Before release I had a second reviewer attack the code with the threat model in hand, with instructions to report only what it could demonstrate. It found nine things. None got a refused tool call to the server. All are fixed and have tests:
+Before release I ran a second, independent review pass: an AI agent that had not seen the code before, given the threat model and told to attack it and report only what it could demonstrate. No human security reviewer has audited this yet. The pass found nine things. None got a refused tool call to the server. All are fixed and have tests:
 
 1. A response with both `result` and `error` skipped list filtering. Now withheld.
 2. A server "request" carrying a `result` was forwarded whole. Now dropped; messages are forwarded with only their own members.
