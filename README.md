@@ -4,6 +4,13 @@
 
 A policy proxy for MCP servers. It starts the server you name, stands between it and your client, and enforces what the agent is allowed to do: which tools it sees, which it can call, with what arguments, and what comes back. It writes down every decision.
 
+<picture>
+  <source media="(prefers-color-scheme: dark) and (max-width: 640px)" srcset=".github/readme/hero-dark-narrow.svg">
+  <source media="(prefers-color-scheme: dark)" srcset=".github/readme/hero-dark.svg">
+  <source media="(max-width: 640px)" srcset=".github/readme/hero-light-narrow.svg">
+  <img src=".github/readme/hero-light.svg" width="836" alt="Terminal output of mcp-stickler report in read-only mode, run against the official filesystem reference server, version 2.5.0. Tools: 10 visible, 8 hidden. Four visible tools are listed, each with readOnlyHint true, the size of its definition and a hash of it. Two hidden tools, write_file and append_file, are listed with the reason: tool is not declared read-only, and read-only mode is on. The rest is cut. The output ends with the section Read this before trusting the above: read-only mode goes by readOnlyHint, which is the server's own claim, and this is a filter on MCP messages, not a sandbox.">
+</picture>
+
 ```sh
 npx -y github:ACHultman/mcp-stickler#v0.1.0 --read-only -- npx -y @modelcontextprotocol/server-filesystem@2.5.0 ~/project
 ```

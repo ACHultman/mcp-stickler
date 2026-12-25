@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="469" height="746" viewBox="0 0 469 746" role="img" aria-label="Terminal output of mcp-stickler report in read-only mode, run against the official filesystem reference server: 10 tools visible and 8 hidden. Each visible tool is listed with its readOnlyHint, the size of its definition and a hash of it. Each hidden tool is listed with the reason. The output ends with the warning that read-only mode goes by the server's own claim and that this is a filter on MCP messages, not a sandbox.">
+<title>Terminal output of mcp-stickler report in read-only mode, run against the official filesystem reference server: 10 tools visible and 8 hidden. Each visible tool is listed with its readOnlyHint, the size of its definition and a hash of it. Each hidden tool is listed with the reason. The output ends with the warning that read-only mode goes by the server's own claim and that this is a filter on MCP messages, not a sandbox.</title>
+<rect x="0.5" y="0.5" width="468" height="745" rx="8" fill="#ffffff" stroke="#d1d9e0"/>
+<path d="M1 34V8.5a7.5 7.5 0 0 1 7.5-7.5h452a7.5 7.5 0 0 1 7.5 7.5V34z" fill="#f6f8fa"/>
+<path d="M1 34.5h467" stroke="#d1d9e0"/>
+<circle cx="20" cy="17.5" r="5" fill="#c8d1da"/><circle cx="38" cy="17.5" r="5" fill="#c8d1da"/><circle cx="56" cy="17.5" r="5" fill="#c8d1da"/>
+<g font-family='ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", "DejaVu Sans Mono", monospace' font-size="13" fill="#1f2328">
+<text x="234.5" y="22" text-anchor="middle" font-size="12" fill="#59636e">mcp-stickler</text>
+<text x="16" y="64" fill="#59636e">$</text><text x="31.6" y="64" textLength="93.6" font-weight="bold">mcp-stickler</text><text x="133" y="64" textLength="218.4" fill="#59636e">report --read-only -- npx -y</text>
+<text x="31.6" y="84" textLength="413.4" fill="#59636e">@modelcontextprotocol/server-filesystem@2.5.0 project</text>
+<text x="16" y="104" textLength="195">mcp-stickler 0.1.0 report</text>
+<text x="16" y="124" textLength="374.4">server: secure-filesystem-server 2.5.0, protocol</text>
+<text x="16" y="144" textLength="257.4">2026-07-28 (per-request metadata)</text>
+<text x="16" y="164" textLength="109.2">policy: sha256</text><text x="133" y="164" textLength="93.6" fill="#59636e">35c66871ea08</text>
+<text x="16" y="184" textLength="140.4">instructions: none</text>
+<text x="16" y="224" textLength="210.6">Tools: 10 visible, 8 hidden</text>
+<text x="31.6" y="244" textLength="54.6" fill="#1a7f37">visible</text><text x="101.8" y="244" textLength="70.2">read_file</text><text x="312.4" y="244" textLength="140.4">readOnlyHint: true</text>
+<text x="101.8" y="264" textLength="46.8">1009 B</text><text x="164.2" y="264" textLength="93.6" fill="#59636e">0e9babed8e13</text>
+<text x="31.6" y="284" textLength="54.6" fill="#1a7f37">visible</text><text x="101.8" y="284" textLength="109.2">read_text_file</text><text x="312.4" y="284" textLength="140.4">readOnlyHint: true</text>
+<text x="101.8" y="304" textLength="46.8">1516 B</text><text x="164.2" y="304" textLength="93.6" fill="#59636e">624e8abbfc4c</text>
+<text x="31.6" y="324" textLength="54.6" fill="#1a7f37">visible</text><text x="101.8" y="324" textLength="117">read_media_file</text><text x="312.4" y="324" textLength="140.4">readOnlyHint: true</text>
+<text x="101.8" y="344" textLength="46.8">1672 B</text><text x="164.2" y="344" textLength="93.6" fill="#59636e">764a0cefb130</text>
+<text x="31.6" y="364" textLength="54.6" fill="#1a7f37">visible</text><text x="101.8" y="364" textLength="148.2">read_multiple_files</text><text x="312.4" y="364" textLength="140.4">readOnlyHint: true</text>
+<text x="101.8" y="384" textLength="46.8">1004 B</text><text x="164.2" y="384" textLength="93.6" fill="#59636e">c7f1382cbb9e</text>
+<text x="31.6" y="404" textLength="46.8" fill="#9a6700">hidden</text><text x="101.8" y="404" textLength="78">write_file</text><text x="312.4" y="404" textLength="85.8">tool is not</text>
+<text x="101.8" y="424" textLength="343.2">declared read-only, and read-only mode is on</text>
+<text x="101.8" y="444" textLength="78">[readOnly]</text>
+<text x="31.6" y="464" textLength="46.8" fill="#9a6700">hidden</text><text x="101.8" y="464" textLength="85.8">append_file</text><text x="312.4" y="464" textLength="85.8">tool is not</text>
+<text x="101.8" y="484" textLength="343.2">declared read-only, and read-only mode is on</text>
+<text x="101.8" y="504" textLength="78">[readOnly]</text>
+<text x="16" y="524" textLength="23.4" fill="#59636e">...</text>
+<text x="16" y="564" textLength="273">Read this before trusting the above</text>
+<text x="31.6" y="584" textLength="382.2">Read-only mode goes by readOnlyHint, which is the</text>
+<text x="31.6" y="604" textLength="296.4">server's own claim. A server that lies</text>
+<text x="31.6" y="624" textLength="421.2">about it gets its tool listed. Check the visible tools</text>
+<text x="31.6" y="644" textLength="195">against source you trust.</text>
+<text x="31.6" y="664" textLength="405.6">This is a filter on MCP messages, not a sandbox. The</text>
+<text x="31.6" y="684" textLength="273">server process can do anything your</text>
+<text x="31.6" y="704" textLength="390">user can, whatever is listed here. Descriptions of</text>
+<text x="31.6" y="724" textLength="335.4">visible entries reach the model as written.</text>
+</g>
+</svg>
