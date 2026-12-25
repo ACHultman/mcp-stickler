@@ -118,6 +118,38 @@ describe("2025 handshake, through a real process", () => {
     expect(s.log().filter((entry) => entry["origin"] === "proxy" && entry["dir"] === "c2s")).toHaveLength(4);
   });
 
+  it("a cancellation sent while a call is held counts at once, in both eras", async () => {
+    // The fixture answers tools/list late, so the first call is held for that long with the cancellation behind it.
+    for (const era of ["legacy", "modern"] as const) {
+      const wrap = (params: Json = {}): Json => (era === "modern" ? modern(params) : params);
+      const s = proxy(["--read-only"], { modes: ["slow-list", era === "modern" ? "modern-only" : "legacy-only"] });
+      if (era === "legacy") await legacyHandshake(s);
+      s.send({ jsonrpc: "2.0", id: 50, method: "tools/list", params: wrap() });
+      s.send({ jsonrpc: "2.0", id: 51, method: "tools/call", params: wrap({ name: "read_note", arguments: { id: "1" } }) });
+      s.send({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 50 } });
+      // The server answers id 50 before it can hear of the cancellation. The client must not see that answer.
+      const called = await s.waitFor((message) => message["id"] === 51);
+      expect((called["result"] as Json)["content"], era).toEqual([{ type: "text", text: "note 1" }]);
+      expect((await s.request("ping", wrap()))["result"], era).toBeDefined();
+      expect(s.received.some((message) => message["id"] === 50), era).toBe(false);
+      const seen = s.calls().map((entry) => (entry["kind"] === "notification" ? `${String(entry["method"])} ${String((entry["params"] as Json | undefined)?.["requestId"])}` : `${String(entry["kind"])} ${String(entry["method"] ?? entry["name"])}`));
+      expect(seen.indexOf("notifications/cancelled 50"), era).toBeGreaterThan(seen.indexOf("call read_note"));
+      expect(s.log().some((entry) => entry["dir"] === "s2c" && entry["rule"] === "response.unsolicited" && entry["decision"] === "dropped"), era).toBe(true);
+
+      // The held call itself, cancelled: the server never runs it and is not told of a cancellation.
+      const t = proxy(["--read-only"], { modes: ["slow-list", era === "modern" ? "modern-only" : "legacy-only"] });
+      if (era === "legacy") await legacyHandshake(t);
+      t.send({ jsonrpc: "2.0", id: 60, method: "tools/call", params: wrap({ name: "read_note", arguments: { id: "2" } }) });
+      t.send({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 60 } });
+      t.send({ jsonrpc: "2.0", id: 61, method: "tools/call", params: wrap({ name: "read_note", arguments: { id: "3" } }) });
+      expect(((await t.waitFor((message) => message["id"] === 61))["result"] as Json)["content"], era).toEqual([{ type: "text", text: "note 3" }]);
+      expect(t.received.some((message) => message["id"] === 60), era).toBe(false);
+      expect(t.calls().filter((entry) => entry["kind"] === "call").map((entry) => (entry["args"] as Json)["id"]), era).toEqual(["3"]);
+      expect(t.calls().some((entry) => entry["method"] === "notifications/cancelled"), era).toBe(false);
+      expect(t.log().filter((entry) => entry["rule"] === "cancel.held").map((entry) => entry["kind"]), era).toEqual(["request", "notification"]);
+    }
+  });
+
   it("progress notifications arrive in order, before the result", async () => {
     const s = proxy(["--read-only"]);
     await legacyHandshake(s);
@@ -520,7 +552,7 @@ describe("the audit log file", () => {
     await s.request("tools/call", { name: "write_note", arguments: { id: "x" } });
     await s.close();
     const log = s.log();
-    expect(log[0]).toMatchObject({ type: "session", version: "0.1.0", policy: { readOnly: true } });
+    expect(log[0]).toMatchObject({ type: "session", version: "0.1.1", policy: { readOnly: true } });
     expect(log[0]?.["envNames"]).toContain("FIXTURE_CALLS");
     expect(log.at(-1)).toMatchObject({ type: "end" });
     expect(log.map((entry) => entry["seq"])).toEqual(log.map((_, index) => index));
@@ -600,7 +632,7 @@ describe("report", () => {
 
 describe("the command line", () => {
   it("prints help and version, and refuses to run with nothing to run", () => {
-    expect(spawnSync(process.execPath, [CLI, "--version"], { encoding: "utf8" }).stdout.trim()).toBe("0.1.0");
+    expect(spawnSync(process.execPath, [CLI, "--version"], { encoding: "utf8" }).stdout.trim()).toBe("0.1.1");
     expect(spawnSync(process.execPath, [CLI, "--help"], { encoding: "utf8" }).stdout).toMatch(/not a sandbox/);
     expect(spawnSync(process.execPath, [CLI, "formats"], { encoding: "utf8" }).stdout).toMatch(/github-token/);
     const none = spawnSync(process.execPath, [CLI, "--read-only"], { encoding: "utf8" });

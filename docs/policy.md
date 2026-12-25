@@ -111,7 +111,7 @@ A refused request from the server is answered by the proxy on the client's behal
 | `-32602` | Tool, resource, prompt or arguments refused. |
 | `-32603` | The server's response was withheld (too large, malformed, or it asked for a refused method), or the proxy stopped, or the server exited with the request unanswered. |
 
-Rule names in `error.data` and in the log: `readOnly`, `tools.allow`, `tools.deny`, `tools.unlisted`, `tools.unverifiable`, `resources.allow`, `resources.deny`, `resources.uri`, `resources.hidden`, `prompts.allow`, `prompts.deny`, `prompts.hidden`, `methods.deny`, `methods.unknown`, `arguments[n].path`, `arguments[n].url`, `arguments[n].deny`, `arguments`, `limits.requestBytes`, `limits.responseBytes`, `limits.definitionBytes`, `hiddenText`, `instructions`, `malformed`, `framing.utf8`, `framing.json`, `framing.jsonrpc`, `framing.mixed`, `framing.batch`, `framing.id`, `framing.duplicateId`, `response.unsolicited`, `progress.unknown`, `cancel.unknown`.
+Rule names in `error.data` and in the log: `readOnly`, `tools.allow`, `tools.deny`, `tools.unlisted`, `tools.unverifiable`, `resources.allow`, `resources.deny`, `resources.uri`, `resources.hidden`, `prompts.allow`, `prompts.deny`, `prompts.hidden`, `methods.deny`, `methods.unknown`, `arguments[n].path`, `arguments[n].url`, `arguments[n].deny`, `arguments`, `limits.requestBytes`, `limits.responseBytes`, `limits.definitionBytes`, `hiddenText`, `instructions`, `malformed`, `framing.utf8`, `framing.json`, `framing.jsonrpc`, `framing.mixed`, `framing.batch`, `framing.id`, `framing.duplicateId`, `response.unsolicited`, `progress.unknown`, `cancel.unknown`, `cancel.held`.
 
 ## Secret formats
 

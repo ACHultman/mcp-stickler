@@ -7,7 +7,7 @@
 <g font-family='ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", "DejaVu Sans Mono", monospace' font-size="13" fill="#f0f6fc">
 <text x="418" y="22" text-anchor="middle" font-size="12" fill="#9198a1">mcp-stickler</text>
 <text x="28" y="64" fill="#9198a1">$</text><text x="43.6" y="64" textLength="93.6" font-weight="bold">mcp-stickler</text><text x="145" y="64" textLength="639.6" fill="#9198a1">report --read-only -- npx -y @modelcontextprotocol/server-filesystem@2.5.0 project</text>
-<text x="28" y="84" textLength="195">mcp-stickler 0.1.0 report</text>
+<text x="28" y="84" textLength="195">mcp-stickler 0.1.1 report</text>
 <text x="28" y="104" textLength="639.6">server: secure-filesystem-server 2.5.0, protocol 2026-07-28 (per-request metadata)</text>
 <text x="28" y="124" textLength="109.2">policy: sha256</text><text x="145" y="124" textLength="93.6" fill="#9198a1">35c66871ea08</text>
 <text x="28" y="144" textLength="140.4">instructions: none</text>

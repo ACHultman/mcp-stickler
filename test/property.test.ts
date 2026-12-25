@@ -9,8 +9,9 @@ import { call, harness, note, req, result, tool, type Json } from "./helpers.js"
  *  P1  no refused call reaches the server
  *  P2  every allowed client message reaches the server, once, in the order sent
  *  P3  every allowed server notification reaches the client, once, in the order sent
- *  P4  every client request gets exactly one answer (none if it was cancelled first),
- *      and nothing is answered that was not asked
+ *  P4  every client request gets exactly one answer, and nothing is answered that was not asked
+ *  P6  once the client has cancelled a request, no answer to it arrives, and a request cancelled
+ *      before the proxy forwarded it never reaches the server
  *  P5  no hidden tool appears in any list the client receives
  *
  * The oracle below decides "allowed" from the scenario itself, with plain set
@@ -133,16 +134,26 @@ async function run(s: Scenario): Promise<void> {
         continue;
       }
       if (action.kind === "cancel") {
-        // Cancel something that, by the oracle's own bookkeeping, is still in flight. The
-        // engine may be holding it in its queue; either way it is the client's to cancel.
+        // Cancel something the client is still waiting on. Either the server has it and has not
+        // answered, or the proxy is holding it: it has neither reached the server nor been answered.
+        // Both are read off what has come out of the proxy, not off anything inside it.
+        const atServer = (id: number): boolean => h.toServer.some((sent) => sent["id"] === id && typeof sent["method"] === "string");
+        const answered = (id: number): boolean => h.toClient.some((got) => got["id"] === id && !("method" in got));
         const inflight = [...asked.entries()].filter(([id, state]) => state === "forwarded" && !serverAnswers.has(id) && !unanswered.every((request) => request["id"] !== id));
-        const target = inflight.length > 0 ? inflight[action.pick % inflight.length]?.[0] : undefined;
+        const held = [...asked.entries()].filter(([id, state]) => state !== "cancelled" && !atServer(id) && !answered(id));
+        const candidates = [...inflight, ...held];
+        const target = candidates.length > 0 ? candidates[action.pick % candidates.length]?.[0] : undefined;
         const message = note("notifications/cancelled", { requestId: target ?? 99_999 });
-        if (target !== undefined) {
+        if (target !== undefined && atServer(target)) {
           asked.set(target, "cancelled");
           expectedAtServer.push(message);
           const index = unanswered.findIndex((request) => request["id"] === target);
           if (index >= 0) unanswered.splice(index, 1);
+        } else if (target !== undefined) {
+          // Held. It must never be forwarded, so the server has nothing to be told about.
+          asked.set(target, "cancelled");
+          const index = expectedAtServer.findIndex((sent) => sent["id"] === target);
+          if (index >= 0) expectedAtServer.splice(index, 1);
         }
         h.client(message);
         continue;
@@ -193,6 +204,10 @@ async function run(s: Scenario): Promise<void> {
     }
   }
   await h.engine.idle();
+  // A server that keeps working after a cancellation: it answers everything the client cancelled, late.
+  for (const [id, state] of asked) if (state === "cancelled") h.server(result(id, { late: true }));
+  await tick();
+  await h.engine.idle();
   pump();
   expect(h.fatal).toEqual([]);
 
@@ -213,7 +228,8 @@ async function run(s: Scenario): Promise<void> {
   for (const [id, state] of asked) {
     const got = byId.get(id) ?? [];
     if (state === "cancelled") {
-      expect(got.length, `request ${String(id)} was cancelled`).toBeLessThanOrEqual(1);
+      // P6. Nothing was delivered for it before the cancellation either: the oracle only cancels what is unanswered.
+      expect(got, `request ${String(id)} was cancelled and still got an answer`).toEqual([]);
       continue;
     }
     expect(got.length, `request ${String(id)} (${state}) got ${String(got.length)} answers`).toBe(1);
@@ -228,10 +244,39 @@ async function run(s: Scenario): Promise<void> {
   }
 }
 
+/**
+ * Sessions the generator found that broke a property. They run first, every time.
+ */
+const REGRESSIONS: [Scenario][] = [
+  // seed 640211154, path "397:0:0:0:2:3:4:6:8", on CI after 0.1.0. The call is held while the proxy lists the
+  // tools, so the cancellation waited behind it. The answer to id 1 came in meanwhile and was delivered; the
+  // cancellation then named nothing in flight, and was dropped instead of forwarded.
+  [
+    {
+      readOnly: false,
+      deny: [],
+      allow: ["write_b"],
+      denyMethods: [],
+      steps: [
+        { who: "client", kind: "list" },
+        { who: "client", kind: "call", name: "read_a" },
+        { who: "client", kind: "cancel", pick: 0 },
+        { who: "server", kind: "forge", id: 1 },
+      ],
+    },
+  ],
+];
+
+/** `STICKLER_PROPERTY_RUNS=200000 STICKLER_PROPERTY_SEED=7 npx vitest run test/property.test.ts` for a long run. */
+const RUNS = Number(process.env["STICKLER_PROPERTY_RUNS"] ?? 0);
+const SEED = process.env["STICKLER_PROPERTY_SEED"];
+const params = (numRuns: number): fc.Parameters<[Scenario]> => ({ numRuns: RUNS > 0 ? RUNS : numRuns, ...(SEED === undefined ? {} : { seed: Number(SEED) }), examples: REGRESSIONS });
+const TIMEOUT = RUNS > 0 ? 3_600_000 : 120_000;
+
 describe("interleavings", () => {
-  it("P1 to P5 hold for arbitrary traffic", async () => {
-    await fc.assert(fc.asyncProperty(scenario, run), { numRuns: 400 });
-  }, 120_000);
+  it("P1 to P6 hold for arbitrary traffic", async () => {
+    await fc.assert(fc.asyncProperty(scenario, run), params(400));
+  }, TIMEOUT);
 
   it("and for traffic that is mostly tool calls under a read-only policy", async () => {
     const calls = fc.record({
@@ -248,6 +293,6 @@ describe("interleavings", () => {
         { maxLength: 80 },
       ),
     });
-    await fc.assert(fc.asyncProperty(calls, run), { numRuns: 300 });
-  }, 120_000);
+    await fc.assert(fc.asyncProperty(calls, run), params(300));
+  }, TIMEOUT);
 });

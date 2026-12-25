@@ -41,6 +41,7 @@ One per JSON-RPC message, in either direction, including the ones the proxy send
 | `shown` | For a list result: `name` and definition `sha256` of each entry delivered (first 500) |
 | `hidden` | For a filtered list: `name` and `rule` of each entry removed (first 500) |
 | `isError` | `true` when a tool result said so |
+| `cancels` | On a client's `notifications/cancelled`: the id of the request it cancelled |
 | `redactions` | For a redacted message: count per format id |
 | `ms` | For a response: time since the request was forwarded |
 | `protocolVersion`, `instructions` | On the response to `initialize` or `server/discover`. `instructions` holds `sha256`, `bytes`, and `stripped` (the rule) if they were removed |
@@ -55,7 +56,7 @@ One per JSON-RPC message, in either direction, including the ones the proxy send
 | `hidden` | A list or handshake result was forwarded with entries or `instructions` removed. |
 | `redacted` | Forwarded with secrets replaced. |
 | `refused` | Not forwarded. If it was a request, the proxy answered it with an error. |
-| `dropped` | Not forwarded and nobody was told: stdout noise, an unsolicited or duplicate response, progress for a token not in flight, a refused notification. |
+| `dropped` | Not forwarded and nobody was told: stdout noise, an unsolicited or duplicate response, progress for a token not in flight, a refused notification, a request the client cancelled before the proxy had forwarded it (`cancel.held`), and the cancellation of such a request, which the server has no use for. |
 
 A message that was both filtered and redacted is recorded as `hidden`, with `redactions` present.
 

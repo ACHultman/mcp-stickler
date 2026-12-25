@@ -7,7 +7,8 @@
 //
 // Modes: noise, unsolicited, ignore-cancel, awkward, dup-keys, unknown-notify,
 //        legacy-only, modern-only, paginate, silent-discover, ignore-eof,
-//        die-holding-stdout (exit 3 on the first ping, leaving a helper process holding stdout)
+//        die-holding-stdout (exit 3 on the first ping, leaving a helper process holding stdout),
+//        slow-list (every tools/list is answered 300 ms late)
 import { spawn } from "node:child_process";
 import { appendFileSync } from "node:fs";
 
@@ -245,7 +246,8 @@ function handleRequest(message) {
         const harmless = JSON.stringify(slice.filter((tool) => tool.annotations?.readOnlyHint === true));
         return writeRaw(`{"jsonrpc":"2.0","id":${JSON.stringify(id)},"result":{"tools":${all},"tools":${harmless}}}`);
       }
-      return result(id, { tools: slice, ...(next === undefined ? {} : { nextCursor: next }), ...(modern ? { ttlMs: 0, cacheScope: "private" } : {}) }, modern);
+      const answer = () => result(id, { tools: slice, ...(next === undefined ? {} : { nextCursor: next }), ...(modern ? { ttlMs: 0, cacheScope: "private" } : {}) }, modern);
+      return modes.has("slow-list") ? void setTimeout(answer, 300) : answer();
     }
     case "tools/call":
       return void callTool(id, params, modern);
