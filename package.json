@@ -1,6 +1,6 @@
 {
   "name": "mcp-stickler",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "A policy proxy for MCP stdio servers. Read-only mode, allow and deny lists, argument guards, redaction, and an audit log, between any client and any server.",
   "license": "MIT",
   "author": "Adam Hultman",

@@ -12,7 +12,7 @@ A policy proxy for MCP servers. It starts the server you name, stands between it
 </picture>
 
 ```sh
-npx -y github:ACHultman/mcp-stickler#v0.1.0 --read-only -- npx -y @modelcontextprotocol/server-filesystem@2.5.0 ~/project
+npx -y github:ACHultman/mcp-stickler#v0.1.1 --read-only -- npx -y @modelcontextprotocol/server-filesystem@2.5.0 ~/project
 ```
 
 Node 22 or later. `~/project` has to exist. npm 12 needs `--allow-git=root` after `-y`. More under [Install](#install).
@@ -56,13 +56,13 @@ It is the companion to [mcp-pedant](https://github.com/ACHultman/mcp-pedant). Th
 Node 22 or later. There is nothing on npm yet; run it from the tag.
 
 ```sh
-npx -y github:ACHultman/mcp-stickler#v0.1.0 --help
+npx -y github:ACHultman/mcp-stickler#v0.1.1 --help
 ```
 
 npm 12 wants `--allow-git=root` before it will install from a git URL:
 
 ```sh
-npx -y --allow-git=root github:ACHultman/mcp-stickler#v0.1.0 --help
+npx -y --allow-git=root github:ACHultman/mcp-stickler#v0.1.1 --help
 ```
 
 Pin by tag. A 40-character commit SHA in that position fails on npm 10.
@@ -74,7 +74,7 @@ Everything before the first `--` configures the proxy. Everything after is the s
 Claude Code:
 
 ```sh
-claude mcp add files -- npx -y github:ACHultman/mcp-stickler#v0.1.0 --read-only --log ~/.mcp-audit/files.jsonl -- npx -y @modelcontextprotocol/server-filesystem ~/project
+claude mcp add files -- npx -y github:ACHultman/mcp-stickler#v0.1.1 --read-only --log ~/.mcp-audit/files.jsonl -- npx -y @modelcontextprotocol/server-filesystem ~/project
 ```
 
 `.mcp.json`, or any client that takes a command and arguments:
@@ -85,7 +85,7 @@ claude mcp add files -- npx -y github:ACHultman/mcp-stickler#v0.1.0 --read-only 
     "files": {
       "command": "npx",
       "args": [
-        "-y", "github:ACHultman/mcp-stickler#v0.1.0",
+        "-y", "github:ACHultman/mcp-stickler#v0.1.1",
         "--read-only",
         "--path-arg", "path,paths", "--path-root", "/home/me/project",
         "--redact-secrets",
@@ -108,7 +108,7 @@ The server gets a minimal environment (PATH, HOME and a few others), not yours. 
 
 ```
 $ mcp-stickler report --read-only -- npx -y @modelcontextprotocol/server-filesystem@2.5.0 ~/project
-mcp-stickler 0.1.0 report
+mcp-stickler 0.1.1 report
 server: secure-filesystem-server 2.5.0, protocol 2026-07-28 (per-request metadata)
 policy: sha256 35c66871ea08
 instructions: none
@@ -190,7 +190,7 @@ About 20 to 35 microseconds a call. Large text passes at 300 to 480 MB/s. Number
 
 ## How it was checked
 
-[docs/verification.md](docs/verification.md) maps each claim to its test. In short: unit tests, property tests over random interleavings with an independent oracle, fuzzing of the parser, a hostile fixture server driven through a real process on both protocol eras, the official SDK client in each negotiation mode, and 26 mutation checks that the tests fail when a piece of enforcement is removed. A separate adversarial review found nine things, which are fixed and listed. It was also run in read-only mode around the reference filesystem server and four of my own servers, and `mcp-pedant` reports the same findings for a server wrapped and unwrapped.
+[docs/verification.md](docs/verification.md) maps each claim to its test. In short: unit tests, property tests over random interleavings with an independent oracle, fuzzing of the parser, a hostile fixture server driven through a real process on both protocol eras, the official SDK client in each negotiation mode, and 30 mutation checks that the tests fail when a piece of enforcement is removed. A separate adversarial review found nine things, which are fixed and listed. After 0.1.0 the property tests found a case where a cancellation did not count while a call was held. It is fixed in 0.1.1 and written up in the same place. It was also run in read-only mode around the reference filesystem server and four of my own servers, and `mcp-pedant` reports the same findings for a server wrapped and unwrapped.
 
 ## Prior art
 

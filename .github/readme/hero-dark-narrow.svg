@@ -8,7 +8,7 @@
 <text x="234.5" y="22" text-anchor="middle" font-size="12" fill="#9198a1">mcp-stickler</text>
 <text x="16" y="64" fill="#9198a1">$</text><text x="31.6" y="64" textLength="93.6" font-weight="bold">mcp-stickler</text><text x="133" y="64" textLength="218.4" fill="#9198a1">report --read-only -- npx -y</text>
 <text x="31.6" y="84" textLength="413.4" fill="#9198a1">@modelcontextprotocol/server-filesystem@2.5.0 project</text>
-<text x="16" y="104" textLength="195">mcp-stickler 0.1.0 report</text>
+<text x="16" y="104" textLength="195">mcp-stickler 0.1.1 report</text>
 <text x="16" y="124" textLength="374.4">server: secure-filesystem-server 2.5.0, protocol</text>
 <text x="16" y="144" textLength="257.4">2026-07-28 (per-request metadata)</text>
 <text x="16" y="164" textLength="109.2">policy: sha256</text><text x="133" y="164" textLength="93.6" fill="#9198a1">35c66871ea08</text>

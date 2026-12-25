@@ -678,3 +678,193 @@ describe("failing closed, continued", () => {
   });
 });
 
+
+describe("cancellation while a call is held", () => {
+  // Under any tool rule, a call made before the proxy has a tool list is held while the proxy lists the
+  // tools itself, and later client lines queue behind it. A cancellation in that queue still has to count
+  // from the moment the client sent it.
+  const tick = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
+  const B_TOOLS = [tool("read_a"), tool("write_b")];
+  const cancel = (requestId: unknown): Json => note("notifications/cancelled", { requestId });
+  const fromClient = (h: Harness): Json[] => h.toServer.filter((message) => !(typeof message["id"] === "string" && (message["id"] as string).startsWith("mcp-stickler:")));
+  const rules = (h: Harness, rule: string): Json[] => h.audit.records.filter((record) => record["rule"] === rule);
+  /** A session with one call held: `read_a` under an allow list, or `write_b` for a call that will be let through. */
+  async function holding(name = "read_a", before: (h: Harness) => void = () => undefined): Promise<Harness> {
+    const h = harness({ tools: { allow: ["write_b"] }, methods: { deny: ["logging/*"] } });
+    before(h);
+    h.client(call(100, name));
+    await tick();
+    return h;
+  }
+
+  for (const [era, meta] of [["2025 handshake", undefined], ["2026-07-28", MODERN_META]] as const) {
+    it(`a cancellation queued behind a held call takes effect at once: the answer is dropped and the server is still told (${era})`, async () => {
+      // Found by the property test: seed 640211154, path 397:0:0:0:2:3:4:6:8.
+      const params = meta ? { _meta: meta } : undefined;
+      const h = harness({ tools: { allow: ["write_b"] } });
+      h.client(req(1, "tools/list", params));
+      h.client(req(2, "tools/call", { name: "read_a", arguments: {}, ...params })); // held: the proxy has seen no tool list yet, so it asks for one
+      await tick();
+      h.client(cancel(1)); // sits behind the held call
+      await tick();
+      h.server(result(1, { tools: B_TOOLS })); // the server has not heard, and answers
+      expect(h.toClient).toEqual([]);
+      await settle(h, B_TOOLS);
+      // Nothing for id 1, the refusal for id 2, and the cancellation reached the server after the list it cancels.
+      expect(h.toClient.map((message) => message["id"])).toEqual([2]);
+      expect(ruleOf(h.toClient[0])).toBe("tools.allow");
+      expect(h.toServer).toEqual([req(1, "tools/list", params), cancel(1)]);
+      expect(h.audit.records.find((record) => record["method"] === "notifications/cancelled")).toMatchObject({ decision: "allowed", cancels: 1 });
+    });
+  }
+
+  it("keeps the cancellation in its place among the other client messages", async () => {
+    const h = await holding("write_b", (h0) => h0.client(req(1, "ping")));
+    h.client(req(2, "ping"));
+    h.client(cancel(1));
+    h.client(req(3, "ping"));
+    h.server(result(1, {}));
+    await settle(h, B_TOOLS);
+    expect(fromClient(h).map((message) => message["id"] ?? message["method"])).toEqual([1, 100, 2, "notifications/cancelled", 3]);
+    expect(h.toClient).toEqual([]);
+  });
+
+  it("progress for the cancelled request stops at once too", async () => {
+    const h = await holding("read_a", (h0) => h0.client(req(1, "resources/list", { _meta: { progressToken: "p" } })));
+    h.server(note("notifications/progress", { progressToken: "p", progress: 1 }));
+    h.client(cancel(1));
+    h.server(note("notifications/progress", { progressToken: "p", progress: 2 }));
+    await settle(h, B_TOOLS);
+    expect(h.toClient.map((message) => (message["params"] as Json | undefined)?.["progress"] ?? message["id"])).toEqual([1, 100]);
+  });
+
+  it("the held call itself can be cancelled: it is never forwarded, never answered, and the server is told nothing", async () => {
+    for (const name of ["write_b", "read_a"]) {
+      // write_b would have been forwarded. read_a would have been refused: the client cancelled first, so it hears nothing either way.
+      const h = await holding(name);
+      h.client(cancel(100));
+      h.client(req(5, "ping"));
+      h.server(result(100, { forged: true }));
+      await settle(h, B_TOOLS);
+      expect(fromClient(h), name).toEqual([req(5, "ping")]);
+      expect(h.toClient, name).toEqual([]);
+      expect(rules(h, "cancel.held").map((record) => [record["kind"], record["decision"], record["id"] ?? record["cancels"]])).toEqual([["request", "dropped", 100], ["notification", "dropped", 100]]);
+      // The tool list the held call asked for was still loaded, and the next call is judged from it.
+      h.client(call(6, "write_b"));
+      h.client(call(7, "read_a"));
+      expect(fromClient(h).map((message) => message["id"])).toEqual([5, 6]);
+      expect(h.toClient.map((message) => message["id"])).toEqual([7]);
+    }
+  });
+
+  it("a request queued behind the held call can be cancelled before it is forwarded, or before it is refused", async () => {
+    const h = await holding();
+    h.client(req(1, "ping")); // would be forwarded
+    h.client(req(2, "logging/setLevel", { level: "debug" })); // would be refused by policy
+    h.client(call(3, "write_b")); // would be forwarded once the list is in
+    h.clientRaw('{"jsonrpc":"2.0","id":4}'); // not a request at all, and would be answered with an error for id 4
+    h.client(req(5, "ping"));
+    for (const id of [1, 2, 3, 4]) h.client(cancel(id));
+    await settle(h, B_TOOLS);
+    expect(fromClient(h)).toEqual([req(5, "ping")]);
+    expect(h.toClient.map((message) => message["id"])).toEqual([100]);
+    expect(rules(h, "cancel.held").filter((record) => record["kind"] === "request").map((record) => record["id"])).toEqual([1, 2, 3, 4]);
+    expect(rules(h, "cancel.held").filter((record) => record["kind"] === "notification")).toHaveLength(4);
+  });
+
+  it("a cancellation that arrives before the request it names cancels nothing", async () => {
+    const h = await holding();
+    h.client(cancel(1));
+    h.client(req(1, "ping"));
+    await settle(h, B_TOOLS);
+    expect(fromClient(h)).toEqual([req(1, "ping")]);
+    h.server(result(1, {}));
+    expect(h.toClient.map((message) => message["id"])).toEqual([100, 1]);
+    expect(rules(h, "cancel.unknown")).toHaveLength(1);
+  });
+
+  it("a request the proxy has already refused is not cancelled at the server, held call or not", async () => {
+    const h = await holding("read_a", (h0) => h0.client(req(1, "logging/setLevel", { level: "debug" })));
+    expect(ruleOf(h.toClient[0])).toBe("methods.deny");
+    h.client(cancel(1));
+    await settle(h, B_TOOLS);
+    expect(fromClient(h)).toEqual([]);
+    expect(h.toClient.map((message) => message["id"])).toEqual([1, 100]);
+    expect(rules(h, "cancel.unknown")).toHaveLength(1);
+  });
+
+  it("a second cancellation for the same request is dropped, in flight or held", async () => {
+    const h = await holding("read_a", (h0) => h0.client(req(1, "ping")));
+    h.client(req(2, "ping"));
+    for (const id of [1, 1, 2, 2, 100, 100]) h.client(cancel(id));
+    h.server(result(1, {}));
+    await settle(h, B_TOOLS);
+    h.client(cancel(1));
+    expect(fromClient(h)).toEqual([req(1, "ping"), cancel(1)]);
+    expect(h.toClient).toEqual([]);
+    expect(rules(h, "cancel.unknown")).toHaveLength(4);
+  });
+
+  it("the client cannot cancel the proxy's own tools/list", async () => {
+    const h = await holding("write_b");
+    const internal = h.toServer[0]?.["id"] as string;
+    expect(internal).toMatch(/^mcp-stickler:/);
+    h.client(cancel(internal));
+    h.client(req(internal, "ping")); // nor borrow its id, nor cancel what it borrowed
+    h.client(cancel(internal));
+    await tick();
+    expect(h.toServer).toHaveLength(1);
+    await settle(h, B_TOOLS);
+    expect(h.toServer.map((message) => message["method"])).toEqual(["tools/call"]);
+    expect(h.toClient).toEqual([]);
+  });
+
+  it("an id used again after its cancellation is a new request", async () => {
+    const h = await holding("read_a", (h0) => h0.client(req(1, "ping")));
+    h.client(cancel(1));
+    h.client(req(1, "resources/list"));
+    h.server(result(1, { late: true })); // the old answer: dropped, and it does not use up the new request
+    await settle(h, B_TOOLS);
+    expect(fromClient(h)).toEqual([req(1, "ping"), cancel(1), req(1, "resources/list")]);
+    expect(h.toClient.map((message) => message["id"])).toEqual([100]);
+    h.server(result(1, { resources: [] }));
+    expect(h.toClient[1]).toEqual(result(1, { resources: [] }));
+    // And the new one can be cancelled in its turn.
+    const h2 = await holding("read_a", (h0) => h0.client(req(1, "ping")));
+    for (const message of [cancel(1), req(1, "resources/list"), cancel(1)]) h2.client(message);
+    await settle(h2, B_TOOLS);
+    expect(fromClient(h2)).toEqual([req(1, "ping"), cancel(1)]);
+    expect(h2.toClient.map((message) => message["id"])).toEqual([100]);
+  });
+
+  it("an id reused while still in flight, then cancelled: both are gone and the server hears one cancellation", async () => {
+    const h = await holding("read_a", (h0) => h0.client(req(1, "ping")));
+    h.client(req(1, "resources/list")); // would have been refused as a duplicate id
+    h.client(cancel(1));
+    h.server(result(1, {}));
+    await settle(h, B_TOOLS);
+    expect(fromClient(h)).toEqual([req(1, "ping"), cancel(1)]);
+    expect(h.toClient.map((message) => message["id"])).toEqual([100]);
+  });
+
+  it("a cancellation that policy refuses changes nothing, held call or not", async () => {
+    const h = harness({ tools: { allow: ["write_b"] }, methods: { deny: ["notifications/cancelled"] } });
+    h.client(req(1, "ping"));
+    h.client(call(100, "read_a"));
+    await tick();
+    h.client(cancel(1));
+    h.client(cancel(100));
+    h.server(result(1, {}));
+    await settle(h, B_TOOLS);
+    expect(fromClient(h)).toEqual([req(1, "ping")]);
+    expect(h.toClient.map((message) => message["id"])).toEqual([1, 100]);
+    expect(rules(h, "methods.deny")).toHaveLength(2);
+  });
+
+  it("a request cancelled from behind a held call is not told when the proxy stops", async () => {
+    const h = await holding("write_b", (h0) => h0.client(req(1, "ping")));
+    h.client(cancel(1));
+    h.engine.abort(new Error("the server exited"));
+    expect(h.toClient).toEqual([]);
+  });
+});

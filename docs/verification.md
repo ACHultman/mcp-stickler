@@ -5,7 +5,7 @@ Each claim in the [threat model](threat-model.md), and the test that holds it. T
 There are four kinds of test here, and they catch different things.
 
 - **`engine.test.ts`, `policy.test.ts`**: the decision logic in memory, one behaviour per test.
-- **`property.test.ts`, `framing.test.ts`**: random input. Hundreds of generated sessions and malformed lines, checked against properties rather than examples.
+- **`property.test.ts`, `framing.test.ts`**: random input. Hundreds of generated sessions and malformed lines, checked against properties rather than examples. This is the kind that found the bug fixed in 0.1.1; see "Found after 0.1.0".
 - **`stdio.test.ts`**: the built CLI as a real child process, wrapping a fixture server that is a real child process, over real pipes. The fixture (`test/fixtures/server.mjs`) speaks both protocol eras, misbehaves on request, and appends everything it is asked to do to a file, so a test can assert that something did *not* reach it.
 - **`sdk.test.ts`**: the official client SDK as the client.
 
@@ -33,7 +33,7 @@ There are four kinds of test here, and they catch different things.
 | A line over the frame cap ends the session | framing: "throws once a line passes the cap, whether in one chunk or many"; stdio: "a line past the frame cap ends the session with a reason" |
 | Stdout noise does not reach the client | engine: "noise from the server is dropped, and logged"; stdio: "a hostile server: noise, forged and duplicate answers, awkward notifications, unknown notifications"; framing: "from the server: never throws, and with nothing in flight delivers no response at all" |
 | Unsolicited and duplicate responses are dropped | engine: "delivers a response only to a request that is in flight, once", "treats 1 and 1.0 as one id, 1 and \"1\" as two, and huge integers by their digits"; property P4 |
-| Nothing arrives for a cancelled request | engine: "cancellation: forwarded for a request in flight, after which a late answer is dropped"; stdio: "cancellation reaches the server, and a server that ignores it cannot answer anyway" |
+| Nothing arrives for a cancelled request, from the moment the proxy reads the cancellation | engine: "cancellation: forwarded for a request in flight, after which a late answer is dropped", and the tests under "cancellation while a call is held", which cover a cancellation queued behind a held call in both eras, its place among the other client messages, progress, the held call itself, requests queued behind it, a cancellation that arrives before its request, one for a request already refused, duplicates, the proxy's own `tools/list`, id reuse before and after, a cancellation policy refuses, and the proxy stopping; stdio: "cancellation reaches the server, and a server that ignores it cannot answer anyway", "a cancellation sent while a call is held counts at once, in both eras"; property P6 |
 | Listed secret formats are redacted | policy: the "secret formats" group, "redaction catches a token that follows an escape code, a literal backslash-n or a percent escape", "private key blocks: found, bounded, and linear in hostile input"; engine: "redacts secrets in results, errors and notifications, and says how many in the log", "redacts a secret that was written with JSON escapes"; stdio: "redaction: secrets are replaced, numbers elsewhere in the same message keep their digits" |
 | `readOnlyHint` must be the boolean `true` | policy and engine read-only tests; the fixture's `string_hint` tool declares `"true"` and is hidden in every stdio and SDK run |
 
@@ -86,21 +86,24 @@ There are four kinds of test here, and they catch different things.
 
 ## The properties
 
-`property.test.ts` generates sessions: a random policy (read-only or not, allow and deny lists, denied methods), then a random interleaving of client traffic (calls to listed, hidden, unlisted and misspelled tools; known, unknown and denied methods; cancellations; garbage lines) and server traffic (answers, forged answers, notifications). An oracle that shares no code with the policy or the engine decides what should happen, from plain set membership. After each session:
+`property.test.ts` generates sessions: a random policy (read-only or not, allow and deny lists, denied methods), then a random interleaving of client traffic (calls to listed, hidden, unlisted and misspelled tools; known, unknown and denied methods; cancellations of requests the server has and of requests the proxy is still holding; garbage lines) and server traffic (answers, forged answers, notifications). At the end the server answers every request the client cancelled, late, as a server that ignores cancellation would. An oracle that shares no code with the policy or the engine decides what should happen, from plain set membership. After each session:
 
 - **P1** no refused call reached the server
 - **P2** every allowed client message reached the server, once, in the order sent
 - **P3** every allowed server notification reached the client, once, in the order sent
-- **P4** every client request got exactly one answer (none if it was cancelled first), and nothing was answered that was not asked
+- **P4** every client request got exactly one answer, and nothing was answered that was not asked
 - **P5** no hidden tool appeared in any list the client received
+- **P6** a request the client cancelled got no answer at all, and one cancelled before the proxy forwarded it never reached the server
 
-Two runs: 400 arbitrary sessions, and 300 that are mostly tool calls under a read-only policy.
+Two runs on every `npm test`: 400 arbitrary sessions, and 300 that are mostly tool calls under a read-only policy. Sessions that once broke a property are pinned in the file and run first.
+
+That is a small sample, and it is how a bug got past 0.1.0. `STICKLER_PROPERTY_RUNS` and `STICKLER_PROPERTY_SEED` set the number of sessions per run and the seed. Before tagging 0.1.1 I ran 200,000 sessions of each of the two runs on five seeds (1, 42, 640211154, 20261224 and -1234567), and 300,000 of each on a seed fast-check picked: 2.6 million sessions, no failures, about 75 seconds a seed on a laptop.
 
 ## Mutation checks
 
-`node scripts/mutate.mjs` removes one piece of enforcement at a time from the source and runs the in-memory tests against it. A mutant the tests still pass with is a check nobody is testing. There are 26: forwarding a refused call, skipping argument guards, calling an unlisted tool, calling through when the list could not be loaded, not waiting for the list, leaving hidden entries in a list, delivering unsolicited responses, keeping cancelled requests answerable, forwarding raw bytes in either direction, accepting mixed messages, fetching hidden prompts and resources, never redacting, ignoring the size limit, delivering any progress token, passing a denied input request, passing unknown methods, accepting a truthy `readOnlyHint`, exact-case resource deny, accepting an empty allow list, argument rules without a listed tool, textual `..`, URLs with credentials, URLs on any port.
+`node scripts/mutate.mjs` removes one piece of enforcement at a time from the source and runs the in-memory tests against it. A mutant the tests still pass with is a check nobody is testing. There are 30: forwarding a refused call, skipping argument guards, calling an unlisted tool, calling through when the list could not be loaded, not waiting for the list, leaving hidden entries in a list, delivering unsolicited responses, keeping cancelled requests answerable, letting a cancellation wait behind a held call before it counts, forwarding a held call the client cancelled, judging a queued request the client cancelled, telling the server about a cancellation of a request it never got, forwarding raw bytes in either direction, accepting mixed messages, fetching hidden prompts and resources, never redacting, ignoring the size limit, delivering any progress token, passing a denied input request, passing unknown methods, accepting a truthy `readOnlyHint`, exact-case resource deny, accepting an empty allow list, argument rules without a listed tool, textual `..`, URLs with credentials, URLs on any port.
 
-All 26 are killed. The first time I ran this, one survived (forwarding the client's raw bytes), because the test harness was parsing what the engine sent before comparing. The harness now keeps the bytes.
+All 30 are killed. The first time I ran this, one survived (forwarding the client's raw bytes), because the test harness was parsing what the engine sent before comparing. The harness now keeps the bytes.
 
 ## Against real servers
 
@@ -160,3 +163,17 @@ Before release I ran a second, independent review pass: an AI agent that had not
 9. Smaller: redaction missed tokens after an escape code; the private-key pattern took a second per megabyte of hostile input; one waiting request was not told when the log failed; a final line without a newline was ignored.
 
 That it found nine is the reason to get a human to do the same.
+
+## Found after 0.1.0
+
+The property test found this one on CI, with fast-check seed 640211154. Four steps: the client lists tools, calls a tool, cancels the list, and the server answers the list.
+
+The threat model said that after the client cancels a request, nothing more arrives for that id. That did not hold while a tool call was being held. Under any tool rule, a call made before the proxy has a tool list waits while the proxy lists the tools itself, and later client lines queue behind it so that the server sees them in order. A cancellation in that queue did nothing until its turn came. If the server answered the request in the meantime, the answer was delivered to the client. When the cancellation's turn did come it named nothing in flight, so it was dropped as `cancel.unknown` and the server never heard it.
+
+What was exposed: a response the client had already cancelled could still arrive, and the server went on working on a request nobody wanted. The window was however long the proxy's own `tools/list` took. That has a ten second timeout on each page. It was not a way around policy. The response that got through was the answer to a request the proxy had allowed, and it was filtered, size-checked and redacted like any other. No refused call reached the server and no hidden entry was shown.
+
+Why 0.1.0 shipped with it: every test of cancellation sent the cancellation with nothing held, and the property oracle let a cancelled request have one answer or none. So the delivered answer passed, and a session only failed when the missing cancellation showed up as a hole in what the server received (P2). That takes a particular four steps in a particular order, and 400 sessions a run had not produced them.
+
+In 0.1.1 a cancellation counts when the proxy reads it. The request it names is taken out of flight at once, and the cancellation keeps its place in the queue for the server. A request that is cancelled while the proxy still holds it, the held call or anything queued behind it, is never forwarded and never answered. The tests are in the "Nothing arrives for a cancelled request" row above. The oracle now requires no answer at all for a cancelled request (P6), cancels held requests as well as forwarded ones, and has the server answer cancelled requests late. The failing session is pinned.
+
+Looking at the code around it, I found one thing I have not changed. If the session dies while a call is held (the log fails, or the server exits), requests queued behind the held call are not told why, where requests already forwarded are. The session is over either way and the client sees the pipe close.

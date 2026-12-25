@@ -54,6 +54,26 @@ interface CatalogueEntry {
   verdict: Verdict;
 }
 
+/** What a client line is, decided from the line alone. Nothing has been logged, answered or forwarded yet. */
+type ClientRead =
+  | { kind: "refuse"; message: Json | null; id: unknown; code: number; verdict: Verdict; extra?: Json }
+  | { kind: "request"; message: Json; method: string; id: unknown; key: string }
+  | { kind: "notification"; message: Json; method: string; tooBig: boolean }
+  | { kind: "response"; message: Json; id: unknown; tooBig: boolean };
+
+/** A client line waiting for its turn. */
+interface Queued {
+  bytes: Buffer;
+  /** Set when the line arrived while an earlier one was being held, so a cancellation can find it. */
+  read?: ClientRead;
+  /** The id this line will be answered under, while it is listed in `waiting`. */
+  waitKey?: string;
+  /** The client cancelled this request before it was forwarded. It is not forwarded and not answered. */
+  cancelled?: boolean;
+  /** A cancellation that took effect when it arrived. `pending` is the request the server has, if it has one. */
+  cancel?: { id: unknown; pending: PendingClient | null };
+}
+
 const LIST_FIELDS: Record<string, { field: string; kind: EntryKind }> = {
   "tools/list": { field: "tools", kind: "tool" },
   "resources/list": { field: "resources", kind: "resource" },
@@ -124,7 +144,9 @@ export class Engine {
   private catalogueGeneration = 0;
   private catalogueLoad: Promise<boolean> | null = null;
   private readonly hashes = new Map<string, string>();
-  private readonly queue: Buffer[] = [];
+  private readonly queue: Queued[] = [];
+  /** Requests the client has sent that have not been forwarded or answered yet, by id: the held call and what is queued behind it. */
+  private readonly waiting = new Map<string, Queued[]>();
   private draining = false;
   private idleWaiters: (() => void)[] = [];
   private dead = false;
@@ -236,11 +258,87 @@ export class Engine {
 
   // --- client to server -----------------------------------------------------
 
-  /** One line from the client. Lines are handled strictly in arrival order. */
+  /**
+   * One line from the client. Lines are judged and forwarded strictly in
+   * arrival order, with one exception: a cancellation takes effect the moment
+   * it arrives, even if it has to wait behind a held call to be forwarded.
+   */
   clientLine(bytes: Buffer): void {
     if (this.dead) return;
-    this.queue.push(bytes);
+    const entry: Queued = { bytes };
+    if (this.draining) this.arrive(entry);
+    this.queue.push(entry);
     if (!this.draining) void this.drain();
+  }
+
+  /**
+   * A line that has to wait, because a call ahead of it is held for the tool
+   * list. Two things cannot wait for its turn. If it is a request, a later
+   * cancellation has to be able to find it. If it is a cancellation, the
+   * client stops expecting an answer now: the request it names is taken out of
+   * flight now, so a response that arrives before the cancellation has been
+   * forwarded is dropped, and anything with that id still waiting here is
+   * never forwarded and never answered. The cancellation itself keeps its
+   * place in the queue, so the server sees client messages in the order sent.
+   */
+  private arrive(entry: Queued): void {
+    let read: ClientRead;
+    try {
+      read = this.readClient(entry.bytes);
+    } catch {
+      return; // It fails again at its turn, where the failure is answered and logged.
+    }
+    entry.read = read;
+    const answersTo = read.kind === "request" ? read.key : read.kind === "refuse" ? idKey(read.id) : null;
+    if (answersTo !== null) return this.wait(entry, answersTo);
+    const target = this.cancelTarget(read);
+    if (target === null) return;
+    const pending = this.forget(target.key) ?? null;
+    const held = this.waiting.get(target.key);
+    if (held) {
+      for (const request of held) request.cancelled = true;
+      this.waiting.delete(target.key);
+    }
+    // Neither: it names nothing the client has sent, and is dropped at its turn.
+    if (pending !== null || held) entry.cancel = { id: target.id, pending };
+  }
+
+  /** The request a line cancels, if the line is a cancellation that policy lets through. */
+  private cancelTarget(read: ClientRead): { key: string; id: unknown } | null {
+    if (read.kind !== "notification" || read.method !== "notifications/cancelled" || read.tooBig) return null;
+    if (!this.policy.method(read.method, "c2s", "notification").ok) return null;
+    const params = own(read.message, "params");
+    const id = isRecord(params) ? own(params, "requestId") : undefined;
+    const key = idKey(id);
+    return key === null ? null : { key, id };
+  }
+
+  private wait(entry: Queued, key: string): void {
+    if (entry.waitKey !== undefined) return;
+    entry.waitKey = key;
+    const list = this.waiting.get(key);
+    if (list) list.push(entry);
+    else this.waiting.set(key, [entry]);
+  }
+
+  /** The line has had its turn. */
+  private release(entry: Queued): void {
+    const key = entry.waitKey;
+    if (key === undefined) return;
+    delete entry.waitKey;
+    const list = this.waiting.get(key);
+    const index = list ? list.indexOf(entry) : -1;
+    if (!list || index < 0) return;
+    list.splice(index, 1);
+    if (list.length === 0) this.waiting.delete(key);
+  }
+
+  /** A request the client cancelled while it was held. The server never sees it, and a cancelled request gets no answer. */
+  private dropCancelled(bytes: Buffer, id: unknown, method: string | null): void {
+    this.drop("c2s", "request", bytes, "cancel.held", "the client cancelled this request before it was forwarded", {
+      ...(idKey(id) === null ? {} : { id: logId(id) }),
+      ...(method === null ? {} : { method }),
+    });
   }
 
   /** Resolves when every client line received so far has been handled. */
@@ -257,13 +355,14 @@ export class Engine {
   private async drain(): Promise<void> {
     this.draining = true;
     for (;;) {
-      const bytes = this.queue.shift();
-      if (bytes === undefined) break;
+      const entry = this.queue.shift();
+      if (entry === undefined) break;
       if (this.dead) continue;
+      const bytes = entry.bytes;
       const held: { promise?: Promise<void> | void } = {};
       this.guard(
         () => {
-          held.promise = this.handleClient(bytes);
+          held.promise = this.handleClient(entry);
         },
         (error) => this.clientFailure(bytes, error),
       );
@@ -278,6 +377,7 @@ export class Engine {
           );
         }
       }
+      this.release(entry);
     }
     this.draining = false;
     const waiters = this.idleWaiters;
@@ -306,51 +406,70 @@ export class Engine {
     else this.drop("c2s", "invalid", bytes, verdict.rule, verdict.why);
   }
 
-  private handleClient(bytes: Buffer): Promise<void> | void {
+  /** Decide what a client line is. No side effects: the same line always reads the same way. */
+  private readClient(bytes: Buffer): ClientRead {
+    const refuse = (message: Json | null, id: unknown, code: number, verdict: Verdict, extra?: Json): ClientRead => ({ kind: "refuse", message, id, code, verdict, ...(extra ? { extra } : {}) });
     const text = decodeUtf8(bytes);
-    if (text === null) return this.refuse(bytes, null, null, CODE.parse, { ok: false, rule: "framing.utf8", why: "the line is not valid UTF-8" });
+    if (text === null) return refuse(null, null, CODE.parse, { ok: false, rule: "framing.utf8", why: "the line is not valid UTF-8" });
     let message: unknown;
     try {
       message = parseLossless(text);
     } catch {
-      return this.refuse(bytes, null, null, CODE.parse, { ok: false, rule: "framing.json", why: "the line is not valid JSON" });
+      return refuse(null, null, CODE.parse, { ok: false, rule: "framing.json", why: "the line is not valid JSON" });
     }
     if (Array.isArray(message)) {
-      return this.refuse(bytes, null, null, CODE.invalidRequest, { ok: false, rule: "framing.batch", why: "JSON-RPC batches are not supported" });
+      return refuse(null, null, CODE.invalidRequest, { ok: false, rule: "framing.batch", why: "JSON-RPC batches are not supported" });
     }
     if (!isRecord(message) || own(message, "jsonrpc") !== "2.0") {
-      return this.refuse(bytes, null, null, CODE.invalidRequest, { ok: false, rule: "framing.jsonrpc", why: "the line is not a JSON-RPC 2.0 message" });
+      return refuse(null, null, CODE.invalidRequest, { ok: false, rule: "framing.jsonrpc", why: "the line is not a JSON-RPC 2.0 message" });
     }
     const method = own(message, "method");
     const hasId = Object.hasOwn(message, "id");
     const id = own(message, "id");
+    const key = idKey(id);
     const tooBig = this.policy.requestBytes !== null && bytes.length > this.policy.requestBytes;
 
     if (typeof method === "string") {
-      if (Object.hasOwn(message, "result") || Object.hasOwn(message, "error")) return this.refuse(bytes, null, idKey(id) === null ? null : id, CODE.invalidRequest, MIXED);
-      if (!hasId) return this.clientNotification(bytes, message, method, tooBig);
-      if (idKey(id) === null) {
-        return this.refuse(bytes, message, null, CODE.invalidRequest, { ok: false, rule: "framing.id", why: "a request id must be a string or a number" });
+      if (Object.hasOwn(message, "result") || Object.hasOwn(message, "error")) return refuse(null, key === null ? null : id, CODE.invalidRequest, MIXED);
+      if (!hasId) return { kind: "notification", message, method, tooBig };
+      if (key === null) {
+        return refuse(message, null, CODE.invalidRequest, { ok: false, rule: "framing.id", why: "a request id must be a string or a number" });
       }
       if (tooBig) {
-        return this.refuse(bytes, null, id, CODE.invalidRequest, {
+        return refuse(null, id, CODE.invalidRequest, {
           ok: false,
           rule: "limits.requestBytes",
           why: `the request is ${String(bytes.length)} bytes, over the limit of ${String(this.policy.requestBytes)}`,
         }, { method });
       }
-      return this.clientRequest(bytes, message, method, id);
+      return { kind: "request", message, method, id, key };
     }
-    if (hasId && (Object.hasOwn(message, "result") || Object.hasOwn(message, "error"))) return this.clientResponse(bytes, message, id, tooBig);
-    return this.refuse(bytes, null, idKey(id) === null ? null : id, CODE.invalidRequest, {
+    if (hasId && (Object.hasOwn(message, "result") || Object.hasOwn(message, "error"))) return { kind: "response", message, id, tooBig };
+    return refuse(null, key === null ? null : id, CODE.invalidRequest, {
       ok: false,
       rule: "framing.jsonrpc",
       why: "the line is not a request, a notification or a response",
     });
   }
 
-  private clientRequest(bytes: Buffer, message: Json, method: string, id: unknown): Promise<void> | void {
-    const key = idKey(id) as string;
+  private handleClient(entry: Queued): Promise<void> | void {
+    const bytes = entry.bytes;
+    const read = entry.read ?? this.readClient(bytes);
+    if (entry.cancelled) return this.dropCancelled(bytes, read.kind === "response" || read.kind === "notification" ? null : read.id, read.kind === "request" ? read.method : null);
+    switch (read.kind) {
+      case "refuse":
+        return this.refuse(bytes, read.message, read.id, read.code, read.verdict, read.extra);
+      case "request":
+        return this.clientRequest(entry, read.message, read.method, read.id, read.key);
+      case "notification":
+        return this.clientNotification(entry, read.message, read.method, read.tooBig);
+      case "response":
+        return this.clientResponse(bytes, read.message, read.id, read.tooBig);
+    }
+  }
+
+  private clientRequest(entry: Queued, message: Json, method: string, id: unknown, key: string): Promise<void> | void {
+    const bytes = entry.bytes;
     if (this.pendingClient.has(key) || this.internal.has(key)) {
       return this.refuse(bytes, message, id, CODE.invalidRequest, { ok: false, rule: "framing.duplicateId", why: "a request with this id is still in flight" });
     }
@@ -381,6 +500,7 @@ export class Engine {
         if (target === null) return malformed("a string name");
         const name = target;
         const finish = (callable: Verdict): void => {
+          if (entry.cancelled) return this.dropCancelled(bytes, id, method);
           if (!callable.ok) return this.refuse(bytes, message, id, CODE.paramsRefused, callable, { target: name, ...extra });
           const guarded = this.policy.arguments(name, args);
           if (!guarded.ok) return this.refuse(bytes, message, id, CODE.paramsRefused, guarded, { target: name, ...extra });
@@ -391,6 +511,8 @@ export class Engine {
         if (known) return finish(known.verdict);
         if (this.catalogueFresh) return finish(UNLISTED);
         // The client has not listed tools, or the list changed. Ask the server ourselves, then decide.
+        // Until then this call is held, and the client may cancel it.
+        this.wait(entry, key);
         return this.loadCatalogue(params).then((loaded) => {
           this.guard(
             () => finish(loaded ? (this.catalogue.get(name)?.verdict ?? UNLISTED) : UNVERIFIABLE),
@@ -476,12 +598,19 @@ export class Engine {
     return pending;
   }
 
-  private clientNotification(bytes: Buffer, message: Json, method: string, tooBig: boolean): void {
+  private clientNotification(entry: Queued, message: Json, method: string, tooBig: boolean): void {
+    const bytes = entry.bytes;
     if (tooBig) return this.drop("c2s", "notification", bytes, "limits.requestBytes", "the notification is over the request size limit", { method });
     const verdict = this.policy.method(method, "c2s", "notification");
     if (!verdict.ok) return this.drop("c2s", "notification", bytes, verdict.rule, verdict.why, { method });
     const extra: Json = {};
-    if (method === "notifications/cancelled") {
+    if (method === "notifications/cancelled" && entry.cancel) {
+      // It took effect when it arrived, behind a held call. What is left is to tell the server, if the server has the request.
+      extra["cancels"] = logId(entry.cancel.id);
+      if (entry.cancel.pending === null) {
+        return this.drop("c2s", "notification", bytes, "cancel.held", "the request it names was cancelled before it was forwarded, so the server has nothing to cancel", { method, ...extra });
+      }
+    } else if (method === "notifications/cancelled") {
       const params = own(message, "params");
       const key = isRecord(params) ? idKey(own(params, "requestId")) : null;
       // Only a request the server actually has can be cancelled. Anything else would tell it about a request I refused.
