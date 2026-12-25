@@ -206,7 +206,7 @@ npm run bench
 
 One runtime dependency (`cross-spawn`, for starting commands correctly on Windows). The proxy core is its own JSON-RPC framing; the official SDK is a dev dependency used only as a test client.
 
-[SECURITY.md](SECURITY.md) says how to report a vulnerability, and [CHANGELOG.md](CHANGELOG.md) says what changed.
+[CONTRIBUTING.md](CONTRIBUTING.md) says what a bug report or a new rule needs, [SECURITY.md](SECURITY.md) says how to report a vulnerability, and [CHANGELOG.md](CHANGELOG.md) says what changed.
 
 ## Related
 
