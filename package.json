@@ -40,6 +40,7 @@
     "lint": "eslint .",
     "test": "vitest run",
     "bench": "node scripts/bench.mjs",
+    "hero": "node scripts/render-hero.mjs",
     "check": "npm run lint && npm run typecheck && npm run build && npm test",
     "prepare": "npm run build"
   },
