@@ -51,6 +51,10 @@ node scripts/mutate.mjs
 
 `node scripts/e2e-servers.mjs servers.json` wraps real servers in read-only mode and compares them with the SDK client, directly and through the proxy. It needs the servers installed and is not part of CI. The header of the script has the file format.
 
+## The README picture
+
+The terminal picture at the top of the README is drawn from real output by `scripts/render-hero.mjs`. If you change what `report` prints, run `npm run build && npm run hero`, look at the four files in `.github/readme/`, and commit them. It runs the report against the filesystem reference server, so it needs the network and is not checked in CI. The header of the script says what is cut and what colour is added.
+
 ## Dependencies
 
 There is one runtime dependency, `cross-spawn`, for starting commands correctly on Windows. The official SDK is a dev dependency used only as a test client. A pull request that adds a runtime dependency needs a reason the standard library cannot meet.
